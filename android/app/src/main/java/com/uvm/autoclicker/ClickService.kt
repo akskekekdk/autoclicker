@@ -1378,20 +1378,22 @@ class ClickService : AccessibilityService() {
         val now = SystemClock.uptimeMillis()
         var target = -1
         for (i in scheduleSessions.indices) if (sessionFireAt[i] <= now) target = i
-        if (target == sessionIdx) {
-            if (startAt > 0) updateInfo() // 유휴 대기 중 카운트다운 갱신
-            return
-        }
         if (target == -1) {
-            // 첫 세션 전: 본 매크로를 보여주며 대기
+            // 첫 세션 전: 본 매크로를 보여주며 대기 (매 틱 카운트다운 갱신)
+            if (sessionIdx != -1) { // 방금 유휴로 전환
+                removeTouchCatchers()
+                acquireWakeLock(bright = false)
+                setScreenDimHint(true)
+                handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
+            }
             sessionIdx = -1
             startAt = sessionFireAt.firstOrNull() ?: 0L
-            removeTouchCatchers()
             baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
-            acquireWakeLock(bright = false)
-            setScreenDimHint(true)
-            handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
             updateInfo()
+            return
+        }
+        if (target == sessionIdx) {
+            if (startAt > 0) updateInfo() // 유휴 대기(반복을 일찍 끝냄) 중 카운트다운 갱신
             return
         }
         // 새 세션 시각 도달 → (실행 중이면 선점하고) 그 매크로를 실행
@@ -1399,6 +1401,8 @@ class ClickService : AccessibilityService() {
         startAt = 0L
         applySessionMacro(scheduleSessions[target])
         activeRepeat = scheduleSessions[target].repeats
+        val name = scheduleSessions[target].macro.ifEmpty { "현재 매크로" }
+        Toast.makeText(this, "${target + 1}번 세션 실행: $name", Toast.LENGTH_SHORT).show()
         beginRun()
     }
 
