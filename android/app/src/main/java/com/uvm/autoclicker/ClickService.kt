@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Path
@@ -1383,9 +1385,10 @@ class ClickService : AccessibilityService() {
         val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
         val dialog = overlayDialog(
             AlertDialog.Builder(theme)
-                .setTitle("매크로 (★ 즐겨찾기 · 이름 눌러 불러오기 · 길게 눌러 삭제)")
+                .setTitle("매크로 (★즐겨찾기 · 이름=불러오기 · 길게=삭제 · 📤=공유)")
                 .setView(ScrollView(theme).apply { addView(rowsBox) })
                 .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
+                .setNeutralButton("가져오기") { _, _ -> showImportMacroDialog() }
                 .setNegativeButton("닫기", null)
         )
 
@@ -1423,17 +1426,140 @@ class ClickService : AccessibilityService() {
                     setOnClickListener { dialog.dismiss(); loadMacro(name) }
                     setOnLongClickListener { dialog.dismiss(); confirmDeleteMacro(name); true }
                 }
+                val shareBtn = TextView(theme).apply {
+                    text = "📤"
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setOnClickListener { exportMacro(name) }
+                }
                 rowsBox.addView(LinearLayout(theme).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     addView(star)
                     addView(label)
+                    addView(shareBtn)
                 })
             }
         }
 
         populate()
         dialog.show()
+    }
+
+    /** 매크로를 공유 코드로 만들어 복사/공유한다. */
+    private fun exportMacro(name: String) {
+        val code = Store.exportMacroCode(this, name)
+        if (code == null) {
+            Toast.makeText(this, "'$name'을(를) 내보내지 못했습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val theme = dialogTheme
+        val field = EditText(theme).apply {
+            setText(code)
+            setSelectAllOnFocus(true)
+            isSingleLine = false
+            textSize = 11f
+            setTextColor(Color.LTGRAY)
+        }
+        val box = LinearLayout(theme).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), 0)
+            addView(TextView(theme).apply {
+                text = "이 코드를 복사해 친구에게 보내세요. 받는 쪽은 매크로 창의 '가져오기'에 붙여넣으면 됩니다.\n"
+            })
+            addView(field)
+        }
+        overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("매크로 공유: $name")
+                .setView(ScrollView(theme).apply { addView(box) })
+                .setPositiveButton("복사") { _, _ ->
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("오토클리커 매크로", code))
+                    Toast.makeText(this, "코드를 복사했습니다", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("공유") { _, _ ->
+                    try {
+                        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, code)
+                        startActivity(Intent.createChooser(send, "매크로 공유").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "공유 앱을 열 수 없어요. '복사'를 쓰세요", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("닫기", null)
+        ).show()
+    }
+
+    /** 공유받은 매크로 코드를 붙여넣어 가져온다. */
+    private fun showImportMacroDialog() {
+        if (running) return
+        val theme = dialogTheme
+        val field = EditText(theme).apply {
+            hint = "여기에 매크로 코드를 붙여넣기"
+            isSingleLine = false
+            textSize = 12f
+        }
+        val box = LinearLayout(theme).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), 0)
+            addView(TextView(theme).apply { text = "친구에게 받은 매크로 코드를 붙여넣고 '불러오기'를 누르세요." })
+            addView(field)
+        }
+        val dialog = overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("매크로 가져오기")
+                .setView(ScrollView(theme).apply { addView(box) })
+                .setPositiveButton("불러오기") { _, _ ->
+                    val parsed = Store.parseMacroCode(field.text.toString())
+                    if (parsed == null) {
+                        Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
+                    } else {
+                        promptImportName(parsed)
+                    }
+                }
+                .setNegativeButton("취소", null)
+        )
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.show()
+        field.requestFocus()
+    }
+
+    /** 가져온 매크로를 저장할 이름을 물어본다 (겹치지 않는 이름을 미리 제안). */
+    private fun promptImportName(parsed: Store.ImportedMacro) {
+        val theme = dialogTheme
+        val input = EditText(theme).apply {
+            setSingleLine()
+            val base = parsed.name.ifBlank { "가져온 매크로" }
+            var candidate = base
+            var n = 2
+            val existing = Store.macroNames(this@ClickService)
+            while (candidate in existing) { candidate = "$base ($n)"; n++ }
+            setText(candidate)
+            setSelectAllOnFocus(true)
+        }
+        val boxView = FrameLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        val dialog = overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("이 이름으로 저장")
+                .setView(boxView)
+                .setPositiveButton("저장") { _, _ ->
+                    val name = input.text.toString().trim()
+                    if (name.isEmpty()) {
+                        Toast.makeText(this, "이름을 입력하세요", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Store.saveMacro(this, name, parsed.config)
+                        Toast.makeText(this, "'$name' 매크로를 가져왔습니다", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("취소", null)
+        )
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.show()
+        input.requestFocus()
     }
 
     private fun showSaveMacroDialog() {

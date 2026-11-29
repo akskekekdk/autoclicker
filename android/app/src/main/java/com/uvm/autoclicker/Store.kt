@@ -1,6 +1,7 @@
 package com.uvm.autoclicker
 
 import android.content.Context
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -181,6 +182,41 @@ object Store {
         val set = favoriteNames(ctx).toMutableSet()
         if (favorite) set.add(name) else set.remove(name)
         prefs(ctx).edit().putString(FAVORITES_KEY, JSONArray(set.toList()).toString()).apply()
+    }
+
+    // --------------------------------------------------------- 매크로 공유(내보내기/가져오기)
+    // 매크로 하나를 base64 코드로 바꿔 친구에게 전달하고, 붙여넣어 불러온다.
+    private const val SHARE_PREFIX = "ACMACRO1:"
+
+    /** 저장된 매크로를 공유용 코드 문자열로 만든다. 없으면 null. */
+    fun exportMacroCode(ctx: Context, name: String): String? {
+        val macroObj = macros(ctx).optJSONObject(name) ?: return null
+        val wrapper = JSONObject()
+            .put("app", "uvm.autoclicker")
+            .put("name", name)
+            .put("macro", macroObj)
+        val bytes = wrapper.toString().toByteArray(Charsets.UTF_8)
+        return SHARE_PREFIX + Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    /** 공유 코드에 담긴 이름과 설정. */
+    data class ImportedMacro(val name: String, val config: Config)
+
+    /** 공유 코드를 해석한다. 형식이 아니거나 깨졌으면 null. */
+    fun parseMacroCode(code: String): ImportedMacro? {
+        return try {
+            // 코드 앞뒤에 다른 글자가 섞여 와도 접두어부터 찾아 쓴다
+            val raw = code.trim()
+            val start = raw.indexOf(SHARE_PREFIX)
+            if (start < 0) return null
+            val b64 = raw.substring(start + SHARE_PREFIX.length).filter { !it.isWhitespace() }
+            val json = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+            val o = JSONObject(json)
+            val macroObj = o.optJSONObject("macro") ?: return null
+            ImportedMacro(o.optString("name", ""), fromJson(macroObj))
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /** 저장된 매크로의 포인트와 실행 설정을 cfg에 덮어쓴다. 없으면 false. */
