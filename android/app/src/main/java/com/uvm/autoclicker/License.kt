@@ -38,10 +38,13 @@ object License {
      */
     fun refresh(ctx: Context): Boolean? {
         return try {
-            val conn = URL(ALLOWLIST_URL).openConnection() as HttpURLConnection
+            // 매번 다른 URL로 요청해 GitHub CDN 캐시(최대 5분)를 우회한다
+            val conn = URL("$ALLOWLIST_URL?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection
             conn.connectTimeout = 10_000
             conn.readTimeout = 10_000
+            conn.instanceFollowRedirects = true
             conn.setRequestProperty("Cache-Control", "no-cache")
+            conn.setRequestProperty("Pragma", "no-cache")
             if (conn.responseCode != 200) {
                 conn.disconnect()
                 return null
