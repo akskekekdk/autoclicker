@@ -77,6 +77,8 @@ class ClickService : AccessibilityService() {
         /** 최고 속도 모드: 더 많은 터치를 한 묶음에, 더 긴 창으로 */
         private const val MAX_BATCH_STROKES_FAST = 60
         private const val BATCH_WINDOW_FAST_MS = 1000L
+        /** 최고 속도 모드에서 터치 누르는 시간의 상한(ms). 길게 눌러 생기는 병목을 없앤다. */
+        private const val FAST_TAP_MS = 5L
         /**
          * 정지 후 이 시간 동안은 마커가 터치를 받지 않는다. 이미 보낸 묶음의 남은 터치가
          * 마커에 닿아 설정 창이 열리는 것을 막는다 (묶음 길이 + 여유).
@@ -1837,7 +1839,8 @@ class ClickService : AccessibilityService() {
         val wantStrokes = if (config.maxSpeed) MAX_BATCH_STROKES_FAST else MAX_BATCH_STROKES
         val maxStrokes = minOf(wantStrokes, GestureDescription.getMaxStrokeCount())
         val windowMs = if (config.maxSpeed) BATCH_WINDOW_FAST_MS else BATCH_WINDOW_MS
-        val tapMs = config.tapDurationMs
+        // 최고 속도 모드에서는 누르는 시간을 짧게 눌러(상한 FAST_TAP_MS) 연타 속도를 끌어올린다
+        val tapMs = if (config.maxSpeed) minOf(config.tapDurationMs, FAST_TAP_MS) else config.tapDurationMs
         val builder = GestureDescription.Builder()
         val highlights = mutableListOf<Pair<Long, Int>>()
         var t = 0L
