@@ -126,8 +126,9 @@ class ClickService : AccessibilityService() {
     /** 눈 버튼: 마커(매크로 포인트)를 화면에서 숨길지. 앱을 켤 때마다 기본값(보임)으로 시작한다. */
     private var markersHidden = false
     private var eyeBtn: TextView? = null
-    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 보여주는 패널 안 텍스트 */
+    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 보여주는 별도 오버레이 */
     private var scheduleView: TextView? = null
+    private var scheduleParams: WindowManager.LayoutParams? = null
     /** 실행 중 각 포인트의 화면 좌표 */
     private var targets: List<FloatArray> = emptyList()
     private var stoppedByTouchAt = 0L
@@ -287,6 +288,9 @@ class ClickService : AccessibilityService() {
     fun hidePanel() {
         stop()
         removeMarkers()
+        scheduleView?.let { v -> try { wm.removeView(v) } catch (_: Exception) {} }
+        scheduleView = null
+        scheduleParams = null
         panel?.let { wm.removeView(it) }
         panel = null
     }
@@ -323,6 +327,7 @@ class ClickService : AccessibilityService() {
         params: WindowManager.LayoutParams,
         onTap: () -> Unit = {},
         onDragEnd: () -> Unit = {},
+        onMove: () -> Unit = {},
     ) {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         var downX = 0f
@@ -345,6 +350,7 @@ class ClickService : AccessibilityService() {
                         params.x = startX + dx.toInt()
                         params.y = startY + dy.toInt()
                         wm.updateViewLayout(window, params)
+                        onMove()
                     }
                 }
                 MotionEvent.ACTION_UP -> if (dragging) onDragEnd() else onTap()
@@ -402,14 +408,18 @@ class ClickService : AccessibilityService() {
             gravity = Gravity.CENTER
             setTextColor(Color.LTGRAY)
         }
-        // 예약 세션 목록 표시 (보이기 상태 + 세션이 있을 때만). 접어도 보인다.
+        // 예약 세션 목록 표시 — 패널과 별개의 오버레이 창으로 띄워 패널 크기에 영향 주지 않는다.
         val schedView = TextView(this).apply {
-            textSize = 9f
+            textSize = 10f
             gravity = Gravity.START
             setTextColor(Color.parseColor("#FFD54F"))
-            setLineSpacing(0f, 0.95f)
-            maxWidth = dp(174)
-            setPadding(dp(5), dp(2), dp(5), dp(3))
+            setLineSpacing(0f, 1f)
+            maxWidth = dp(190)
+            setPadding(dp(8), dp(6), dp(8), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6222222"))
+                cornerRadius = dp(10).toFloat()
+            }
             visibility = View.GONE
         }
         scheduleView = schedView
@@ -449,15 +459,23 @@ class ClickService : AccessibilityService() {
         foldable.dropLast(1).forEach { expandedView.addView(it) }
         expandedView.addView(foldBtn)
         expandedView.addView(infoText)
-        expandedView.addView(schedView)
 
         panelParams = overlayParams(0, resources.displayMetrics.heightPixels / 4)
-        makeDraggable(handle, expandedView, panelParams)
+        // 패널을 끌면 예약 목록 오버레이도 같이 따라오게 한다
+        makeDraggable(handle, expandedView, panelParams, onMove = { positionScheduleView() })
         applyPanelOrientation()
         wm.addView(expandedView, panelParams)
         panel = expandedView
+        // 예약 목록은 패널과 독립된 창(터치 통과)으로 띄운다 → 패널 크기가 변하지 않는다
+        val schedP = overlayParams(0, 0).apply {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        scheduleParams = schedP
+        wm.addView(schedView, schedP)
         setMinimized(false)
         updateInfo()
+        // 패널이 실제로 배치된 뒤 예약 목록 위치를 한 번 더 맞춘다
+        expandedView.post { positionScheduleView() }
     }
 
     private fun togglePanelOrientation() {
@@ -470,6 +488,7 @@ class ClickService : AccessibilityService() {
             panelParams.x = panelParams.x.coerceIn(0, (dm.widthPixels - expandedView.width).coerceAtLeast(0))
             panelParams.y = panelParams.y.coerceIn(0, (dm.heightPixels - expandedView.height).coerceAtLeast(0))
             if (panel != null) wm.updateViewLayout(expandedView, panelParams)
+            positionScheduleView()
         }
     }
 
@@ -492,9 +511,6 @@ class ClickService : AccessibilityService() {
                 else LinearLayout.LayoutParams(btnW, dp(28))
                 infoText -> if (horizontal) LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnH)
                 else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT)
-                scheduleView -> LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-                )
                 else -> LinearLayout.LayoutParams(btnW, btnH)
             }
         }
@@ -533,10 +549,11 @@ class ClickService : AccessibilityService() {
         updateScheduleView()
     }
 
-    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 패널에 보여준다. */
+    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 별도 오버레이로 보여준다. */
     private fun updateScheduleView() {
         val v = scheduleView ?: return
-        val sessions = config.sessions
+        // 실행 중에는 config가 세션 매크로로 바뀌어 config.sessions가 비므로, 시작 때 고정한 목록을 쓴다.
+        val sessions = if (running && scheduleSessions.isNotEmpty()) scheduleSessions else config.sessions
         if (markersHidden || sessions.isEmpty()) {
             v.visibility = View.GONE
             return
@@ -548,10 +565,33 @@ class ClickService : AccessibilityService() {
             val h = s.startSec / 3600
             val m = s.startSec / 60 % 60
             val sec = s.startSec % 60
-            sb.append("\n${i + 1}. $name · $cnt · ${h}:${"%02d".format(m)}:${"%02d".format(sec)}")
+            val mark = if (running && i == sessionIdx) "▶ " else ""
+            sb.append("\n$mark${i + 1}. $name · $cnt · ${h}:${"%02d".format(m)}:${"%02d".format(sec)}")
         }
         v.text = sb.toString()
         v.visibility = View.VISIBLE
+        positionScheduleView()
+    }
+
+    /** 예약 목록 오버레이를 패널 옆(오른쪽, 넘치면 왼쪽)에 붙여 둔다. 패널 레이아웃에는 영향 없음. */
+    private fun positionScheduleView() {
+        val v = scheduleView ?: return
+        val p = scheduleParams ?: return
+        if (v.visibility != View.VISIBLE || panel == null) return
+        val dm = resources.displayMetrics
+        v.measure(
+            View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST),
+        )
+        val sw = v.measuredWidth
+        val sh = v.measuredHeight
+        val pw = panel?.width?.takeIf { it > 0 } ?: dp(60)
+        val gap = dp(6)
+        var x = panelParams.x + pw + gap
+        if (x + sw > dm.widthPixels) x = panelParams.x - sw - gap // 오른쪽이 넘치면 왼쪽
+        p.x = x.coerceIn(0, (dm.widthPixels - sw).coerceAtLeast(0))
+        p.y = panelParams.y.coerceIn(0, (dm.heightPixels - sh).coerceAtLeast(0))
+        wm.updateViewLayout(v, p)
     }
 
     /** 마커 색: 실행 중인 것은 초록, 예약 포인트는 파랑, 나머지는 빨강 */
