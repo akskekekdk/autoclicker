@@ -160,6 +160,27 @@ object Store {
     fun deleteMacro(ctx: Context, name: String) {
         val all = macros(ctx).apply { remove(name) }
         prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
+        setFavorite(ctx, name, false) // 삭제한 매크로는 즐겨찾기에서도 뺀다
+    }
+
+    // ------------------------------------------------------------- favorites
+    // 즐겨찾기(별★) 매크로 이름 집합. 목록에서 위로 올라오고 ★로 표시된다.
+    private const val FAVORITES_KEY = "macro_favorites"
+
+    fun favoriteNames(ctx: Context): Set<String> =
+        try {
+            val a = JSONArray(prefs(ctx).getString(FAVORITES_KEY, "[]"))
+            (0 until a.length()).map { a.getString(it) }.toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+
+    fun isFavorite(ctx: Context, name: String): Boolean = name in favoriteNames(ctx)
+
+    fun setFavorite(ctx: Context, name: String, favorite: Boolean) {
+        val set = favoriteNames(ctx).toMutableSet()
+        if (favorite) set.add(name) else set.remove(name)
+        prefs(ctx).edit().putString(FAVORITES_KEY, JSONArray(set.toList()).toString()).apply()
     }
 
     /** 저장된 매크로의 포인트와 실행 설정을 cfg에 덮어쓴다. 없으면 false. */

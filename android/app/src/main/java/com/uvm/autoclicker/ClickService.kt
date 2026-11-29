@@ -1258,27 +1258,64 @@ class ClickService : AccessibilityService() {
         dialog.show()
     }
 
-    /** 저장된 매크로 목록: 누르면 불러오기, 길게 누르면 삭제, 아래 버튼으로 현재 상태 저장. */
+    /** 저장된 매크로 목록: ★로 즐겨찾기 등록(위로 정렬), 이름을 누르면 불러오기, 길게 누르면 삭제. */
     private fun showMacroDialog() {
         if (running) return
-        val names = Store.macroNames(this)
-        val labels = names.map { if (it == config.currentMacro) "✓ $it" else it }.toTypedArray()
-        val builder = AlertDialog.Builder(dialogTheme)
-            .setTitle(if (names.isEmpty()) "저장된 매크로 없음" else "매크로 불러오기 (길게 누르면 삭제)")
-            .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
-            .setNegativeButton("닫기", null)
-        if (names.isEmpty()) {
-            builder.setMessage("'현재 상태 저장'을 눌러 지금 포인트와 설정을 이름 붙여 저장하세요.")
-        } else {
-            builder.setItems(labels) { _, which -> loadMacro(names[which]) }
+        val theme = dialogTheme
+        val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
+        val dialog = overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("매크로 (★ 즐겨찾기 · 이름 눌러 불러오기 · 길게 눌러 삭제)")
+                .setView(ScrollView(theme).apply { addView(rowsBox) })
+                .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
+                .setNegativeButton("닫기", null)
+        )
+
+        fun populate() {
+            rowsBox.removeAllViews()
+            val all = Store.macroNames(this)
+            val favs = Store.favoriteNames(this)
+            // 즐겨찾기를 위로, 그 안에서는 이름순(= macroNames가 이미 정렬됨)
+            val ordered = all.filter { it in favs } + all.filter { it !in favs }
+            if (ordered.isEmpty()) {
+                rowsBox.addView(TextView(theme).apply {
+                    text = "'현재 상태 저장'을 눌러 지금 포인트와 설정을 이름 붙여 저장하세요."
+                    setPadding(dp(8), dp(12), dp(8), dp(12))
+                })
+                return
+            }
+            for (name in ordered) {
+                val isFav = name in favs
+                val star = TextView(theme).apply {
+                    text = if (isFav) "★" else "☆"
+                    textSize = 22f
+                    setTextColor(if (isFav) Color.parseColor("#FFC107") else Color.GRAY)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(10), dp(14), dp(10))
+                    setOnClickListener {
+                        Store.setFavorite(this@ClickService, name, !isFav)
+                        populate()
+                    }
+                }
+                val label = TextView(theme).apply {
+                    text = if (name == config.currentMacro) "✓ $name" else name
+                    textSize = 17f
+                    setPadding(0, dp(12), dp(8), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener { dialog.dismiss(); loadMacro(name) }
+                    setOnLongClickListener { dialog.dismiss(); confirmDeleteMacro(name); true }
+                }
+                rowsBox.addView(LinearLayout(theme).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(star)
+                    addView(label)
+                })
+            }
         }
-        val dialog = overlayDialog(builder)
+
+        populate()
         dialog.show()
-        dialog.listView?.setOnItemLongClickListener { _, _, position, _ ->
-            dialog.dismiss()
-            confirmDeleteMacro(names[position])
-            true
-        }
     }
 
     private fun showSaveMacroDialog() {
