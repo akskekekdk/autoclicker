@@ -410,7 +410,6 @@ class ClickService : AccessibilityService() {
             panelButton("－", "삭제") { removeLastPoint() }.apply {
                 setOnLongClickListener { undoDelete(); true }
             },
-            panelButton("🔢", "순서") { toggleResequence() }.also { seqBtn = it },
             panelButton("👁", "숨기기") { toggleMarkersHidden() }.also { eyeBtn = it },
             panelButton("🔁", "반복") { showRepeatDialog() },
             panelButton("⏰", "예약") { showScheduleDialog() },
