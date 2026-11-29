@@ -194,6 +194,55 @@ class ClickService : AccessibilityService() {
         // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
         registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
         showPanel()
+        refreshLicense() // 승인 목록을 조용히 갱신 (승인/차단 반영)
+    }
+
+    /** 승인 목록을 백그라운드로 확인해 캐시를 갱신한다. */
+    private fun refreshLicense(onDone: ((Boolean?) -> Unit)? = null) {
+        Thread {
+            val result = License.refresh(this)
+            handler.post { onDone?.invoke(result) }
+        }.start()
+    }
+
+    /** 승인되지 않은 기기임을 알리고, 기기 ID를 복사/재확인할 수 있게 한다. */
+    private fun showLicenseBlock() {
+        val theme = dialogTheme
+        val id = License.deviceId(this)
+        val idView = EditText(theme).apply {
+            setText(id)
+            setSelectAllOnFocus(true)
+            keyListener = null // 읽기 전용이지만 선택·복사는 가능
+        }
+        val box = LinearLayout(theme).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(TextView(theme).apply {
+                text = "이 기기는 아직 승인되지 않았습니다.\n아래 '기기 ID'를 관리자에게 보내 승인받은 뒤 '다시 확인'을 누르세요."
+            })
+            addView(idView)
+        }
+        overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("승인 필요")
+                .setView(box)
+                .setPositiveButton("ID 복사") { _, _ ->
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("deviceId", id))
+                    Toast.makeText(this, "기기 ID를 복사했습니다", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("다시 확인") { _, _ ->
+                    Toast.makeText(this, "확인 중…", Toast.LENGTH_SHORT).show()
+                    refreshLicense {
+                        Toast.makeText(
+                            this,
+                            if (License.isApproved(this)) "승인됨! ▶를 다시 누르세요" else "아직 승인되지 않았습니다",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+                .setNegativeButton("닫기", null)
+        ).show()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -1316,6 +1365,13 @@ class ClickService : AccessibilityService() {
     }
 
     private fun start() {
+        // 승인되지 않은 기기는 실행을 막는다 (공유 대상만 사용)
+        if (!License.isApproved(this)) {
+            showLicenseBlock()
+            // 방금 승인됐을 수 있으니 한 번 더 확인
+            refreshLicense { if (License.isApproved(this)) Toast.makeText(this, "승인되었습니다. ▶를 다시 누르세요", Toast.LENGTH_LONG).show() }
+            return
+        }
         // 순서 정하기 모드가 켜진 채 실행하면, 지금까지 누른 순서를 먼저 적용하고 모드를 끈다
         if (resequencing) {
             resequencing = false

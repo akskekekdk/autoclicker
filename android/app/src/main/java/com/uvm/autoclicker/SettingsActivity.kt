@@ -95,6 +95,31 @@ class SettingsActivity : Activity() {
             addView(button("브라우저로 받기") { Updater.openReleasePage(this@SettingsActivity) })
         }
 
+        // 앱 승인 (공유 대상만 사용)
+        card("앱 승인").apply {
+            val id = License.deviceId(this@SettingsActivity)
+            fun statusLabel() = if (License.isApproved(this@SettingsActivity)) "상태: 승인됨 ✓" else "상태: 미승인 (관리자 승인 필요)"
+            val statusLine = text(statusLabel())
+            addView(statusLine)
+            addView(text("기기 ID: $id"))
+            addView(button("기기 ID 복사") {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("deviceId", id))
+                Toast.makeText(this@SettingsActivity, "기기 ID를 복사했습니다", Toast.LENGTH_SHORT).show()
+            })
+            addView(button("승인 다시 확인") {
+                Toast.makeText(this@SettingsActivity, "확인 중…", Toast.LENGTH_SHORT).show()
+                Thread {
+                    License.refresh(this@SettingsActivity)
+                    runOnUiThread {
+                        statusLine.text = statusLabel()
+                        Toast.makeText(this@SettingsActivity, if (License.isApproved(this@SettingsActivity)) "승인됨 ✓" else "아직 미승인", Toast.LENGTH_LONG).show()
+                    }
+                }.start()
+            })
+            addView(hint("이 '기기 ID'를 관리자에게 보내 승인받으면 사용할 수 있습니다. 승인 전에는 ▶ 시작이 막힙니다."))
+        }
+
         // 접근성 권한
         card("접근성 권한").apply {
             statusText = text("").apply { setTypeface(typeface, Typeface.BOLD) }
