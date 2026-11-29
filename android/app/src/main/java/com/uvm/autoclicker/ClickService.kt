@@ -1953,6 +1953,8 @@ class ClickService : AccessibilityService() {
         var finished = false
         var swipeLead = 0L // 다음 묶음이 밀기로 시작하면, 그 앞에 둘 여유 시간
         var batchGroup = Int.MIN_VALUE // 이번 묶음이 담고 있는 그룹 번호 (첫 터치가 정해진다)
+        var batchLocX = Int.MIN_VALUE // 이번 묶음의 탭 위치 (다른 위치가 오면 묶음을 끊는다)
+        var batchLocY = Int.MIN_VALUE
         var batchHasSwipe = false // 이번 묶음에 밀기가 들어 있는가 (진단 표시 + 가로채기 처리용)
         var backThisBatch = false // 이번 묶음이 뒤로가기(전역 동작)인가
         while (strokes < maxStrokes && (steps == 0 || t <= windowMs)) {
@@ -1978,6 +1980,13 @@ class ClickService : AccessibilityService() {
             val stepGroup = if (timed) -1 else cycleGroups.getOrElse(index) { 0 }
             if (strokes > 0 && stepGroup != batchGroup) break
             if (strokes == 0) batchGroup = stepGroup
+            // 다른 '위치'의 탭을 한 제스처에 여러 획으로 담으면 안드로이드가 멀티터치로 취급해
+            // 게임이 첫 탭만 인식한다. 위치가 바뀌면 묶음을 끊어 각 위치를 별도 제스처로 보낸다.
+            // (같은 위치 연타는 계속 묶어서 빠르게 유지)
+            if (point0.action == Action.TAP) {
+                if (strokes > 0 && (point0.x != batchLocX || point0.y != batchLocY)) break
+                if (strokes == 0) { batchLocX = point0.x; batchLocY = point0.y }
+            }
             // 밀기(스크롤)는 앞의 터치와 섞이면 안 먹힐 수 있어, 단독 묶음으로 보낸다.
             // 또 바로 앞 동작 직후엔 화면이 안 정리돼 첫 밀기가 묻히므로, 밀기 앞에 여유를 둔다.
             if (point0.action != Action.TAP && strokes > 0) { swipeLead = SWIPE_LEAD_MS; break }
