@@ -1133,13 +1133,21 @@ class ClickService : AccessibilityService() {
 
         val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
         // 각 세션 행의 입력칸을 들고 있다가 저장할 때 읽는다
-        data class Row(val view: View, val h: EditText, val m: EditText, val s: EditText, val rep: EditText, val macro: () -> String)
+        data class Row(val view: View, val h: EditText, val m: EditText, val s: EditText, val rep: EditText, val inf: CheckBox, val macro: () -> String)
         val rows = mutableListOf<Row>()
         fun addRow(startSec: Int, repeats: Int, macroName: String) {
             val h = numberInput(startSec / 3600, 40)
             val m = numberInput(startSec / 60 % 60, 40)
             val s = numberInput(startSec % 60, 40)
-            val rep = numberInput(repeats, 44)
+            val rep = numberInput(if (repeats == 0) 1 else repeats, 44)
+            // 반복을 '무한'으로 (0회). 체크하면 숫자 칸은 쓰지 않는다. 마지막 세션이면 ■ 정지까지 계속 돈다.
+            val inf = CheckBox(theme).apply {
+                text = "무한"
+                isChecked = repeats == 0
+            }
+            fun syncInf() { rep.isEnabled = !inf.isChecked; rep.alpha = if (inf.isChecked) 0.4f else 1f }
+            inf.setOnCheckedChangeListener { _, _ -> syncInf() }
+            syncInf()
             var macroSel = macroName
             val macroBtn = android.widget.Button(theme)
             macroBtn.text = "매크로: " + macroSel.ifEmpty { "현재" }
@@ -1172,10 +1180,10 @@ class ClickService : AccessibilityService() {
                 addView(LinearLayout(theme).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    addView(rep); addView(small("회 반복   ")); addView(del)
+                    addView(rep); addView(small("회 반복 ")); addView(inf); addView(small("   ")); addView(del)
                 })
             }
-            rows.add(Row(row, h, m, s, rep) { macroSel })
+            rows.add(Row(row, h, m, s, rep, inf) { macroSel })
             rowsBox.addView(row)
         }
         config.sessions.forEach { addRow(it.startSec, it.repeats, it.macro) }
@@ -1232,11 +1240,13 @@ class ClickService : AccessibilityService() {
                         val hv = r.h.text.toString().ifBlank { "0" }.toIntOrNull()
                         val mv = r.m.text.toString().ifBlank { "0" }.toIntOrNull()
                         val sv = r.s.text.toString().ifBlank { "0" }.toIntOrNull()
-                        val rp = r.rep.text.toString().ifBlank { "1" }.toIntOrNull()
-                        if (hv == null || mv == null || sv == null || rp == null || hv < 0 || mv < 0 || sv < 0 || rp < 1) {
-                            Toast.makeText(this, "시간은 0 이상, 횟수는 1 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
+                        val infinite = r.inf.isChecked
+                        val rpField = r.rep.text.toString().ifBlank { "1" }.toIntOrNull()
+                        if (hv == null || mv == null || sv == null || rpField == null || hv < 0 || mv < 0 || sv < 0 || (!infinite && rpField < 1)) {
+                            Toast.makeText(this, "시간은 0 이상, 횟수는 1 이상으로 입력하세요 ('무한' 체크 시 끝까지)", Toast.LENGTH_SHORT).show()
                             return@setPositiveButton
                         }
+                        val rp = if (infinite) 0 else rpField
                         newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rp, r.macro()))
                     }
                     newSessions.sortBy { it.startSec }

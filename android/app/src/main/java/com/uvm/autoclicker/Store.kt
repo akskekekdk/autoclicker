@@ -252,7 +252,7 @@ object Store {
                 val a = o.optJSONArray("sessions") ?: JSONArray()
                 MutableList(a.length()) { i ->
                     val so = a.getJSONObject(i)
-                    RunSession(so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(1), so.optString("macro", ""))
+                    RunSession(so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(0), so.optString("macro", ""))
                 }
             },
             o.optInt("keepAliveSec", 0).coerceAtLeast(0),
