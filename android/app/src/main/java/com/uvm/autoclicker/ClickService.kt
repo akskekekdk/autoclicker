@@ -123,6 +123,9 @@ class ClickService : AccessibilityService() {
     private var resequencing = false
     private val resequenceOrder = mutableListOf<Int>()
     private var seqBtn: TextView? = null
+    /** 눈 버튼: 마커(매크로 포인트)를 화면에서 숨길지. 앱을 켤 때마다 기본값(보임)으로 시작한다. */
+    private var markersHidden = false
+    private var eyeBtn: TextView? = null
     /** 실행 중 각 포인트의 화면 좌표 */
     private var targets: List<FloatArray> = emptyList()
     private var stoppedByTouchAt = 0L
@@ -408,6 +411,7 @@ class ClickService : AccessibilityService() {
                 setOnLongClickListener { undoDelete(); true }
             },
             panelButton("🔢", "순서") { toggleResequence() }.also { seqBtn = it },
+            panelButton("👁", "숨기기") { toggleMarkersHidden() }.also { eyeBtn = it },
             panelButton("🔁", "반복") { showRepeatDialog() },
             panelButton("⏰", "예약") { showScheduleDialog() },
             panelButton("💾", "매크로") { showMacroDialog() },
@@ -478,11 +482,19 @@ class ClickService : AccessibilityService() {
         applyMarkerVisibility()
     }
 
+    /** 눈 버튼: 마커(매크로 포인트)를 보이기/숨기기 토글. 실행 중에도 쓸 수 있다. */
+    private fun toggleMarkersHidden() {
+        markersHidden = !markersHidden
+        eyeBtn?.text = if (markersHidden) buttonText("🙈", "보이기") else buttonText("👁", "숨기기")
+        applyMarkerVisibility()
+    }
+
     private fun applyMarkerVisibility() {
-        val visible = !minimized || running
+        // 눈 버튼으로 숨기면(markersHidden) 상태와 상관없이 마커를 감춘다.
+        val visible = (!minimized || running) && !markersHidden
         markers.forEach { it.view.visibility = if (visible) View.VISIBLE else View.GONE }
-        // 미리보기는 정지 상태에서 패널이 펼쳐져 있을 때만 보인다
-        val pv = !running && !minimized
+        // 미리보기는 정지 상태에서 패널이 펼쳐져 있고, 숨기지 않았을 때만 보인다
+        val pv = !running && !minimized && !markersHidden
         previewMarkers.forEach { it.visibility = if (pv) View.VISIBLE else View.GONE }
     }
 
@@ -935,6 +947,9 @@ class ClickService : AccessibilityService() {
         config.points.forEachIndexed { i, p -> markers.add(createMarker(i, labels[i], p)) }
         addEndMacroPreview()
         applyMarkerVisibility()
+        // 실행 중(예약 세션 전환·종료 매크로·대기 중 유지 탭 등)에 마커를 새로 만들면
+        // 기본값이 '터치 가능'이라 주입된 탭을 마커가 가로챈다. 실행 중이면 터치 통과로 다시 고정한다.
+        if (running) setMarkersTouchable(false)
         updateInfo()
     }
 
@@ -1581,6 +1596,10 @@ class ClickService : AccessibilityService() {
         handler.removeCallbacks(keepAliveRunnable)
         acquireWakeLock(bright = true)
         setScreenDimHint(false)
+        // 예약 세션·종료 매크로는 실행 직전에 rebuildMarkers()로 마커를 새로 만드는데,
+        // 새 마커는 기본적으로 '터치 가능'이라 주입된 탭이 마커에 가로채여 editPoint가 열리고
+        // 첫 포인트 뒤에 멈추던 문제가 있었다. 모든 실행 시작에서 마커를 터치 통과로 다시 고정한다.
+        setMarkersTouchable(false)
         index = 0
         tapRepeat = 0
         pointStartAt = 0L
