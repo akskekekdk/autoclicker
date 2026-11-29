@@ -2087,14 +2087,9 @@ class ClickService : AccessibilityService() {
             override fun onCancelled(g: GestureDescription?) {
                 if (!running) return
                 if (batchHasSwipe && config.swipeDebug) swipeToast("밀기 취소됨")
-                // 앱이 터치하는 중에 사용자가 화면을 만지면 시스템이 앱의 터치를 취소한다.
-                // 단, 밀기만 들어있는 묶음의 취소는 사용자 터치가 아니라 제스처 거부일 수 있으므로
-                // (게임이 밀기를 중간에 가로채는 경우) 화면터치 정지로 오인해 멈추지 않는다.
-                if (config.stopMode == StopMode.ANY_TOUCH && !batchHasSwipe) {
-                    stopByTouch()
-                } else {
-                    handler.postDelayed({ afterBatch() }, nextGap)
-                }
+                // 제스처 취소는 사용자 터치뿐 아니라 게임의 입력 가로채기·화면 전환으로도 일어나므로
+                // 이것으로 매크로를 멈추지 않는다 (오작동 방지). 화면 터치 정지는 감지층(catcher)이 담당한다.
+                handler.postDelayed({ afterBatch() }, nextGap)
             }
         }
         if (!dispatchGesture(builder.build(), callback, handler)) {
