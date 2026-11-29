@@ -126,6 +126,8 @@ class ClickService : AccessibilityService() {
     /** 눈 버튼: 마커(매크로 포인트)를 화면에서 숨길지. 앱을 켤 때마다 기본값(보임)으로 시작한다. */
     private var markersHidden = false
     private var eyeBtn: TextView? = null
+    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 보여주는 패널 안 텍스트 */
+    private var scheduleView: TextView? = null
     /** 실행 중 각 포인트의 화면 좌표 */
     private var targets: List<FloatArray> = emptyList()
     private var stoppedByTouchAt = 0L
@@ -400,6 +402,17 @@ class ClickService : AccessibilityService() {
             gravity = Gravity.CENTER
             setTextColor(Color.LTGRAY)
         }
+        // 예약 세션 목록 표시 (보이기 상태 + 세션이 있을 때만). 접어도 보인다.
+        val schedView = TextView(this).apply {
+            textSize = 9f
+            gravity = Gravity.START
+            setTextColor(Color.parseColor("#FFD54F"))
+            setLineSpacing(0f, 0.95f)
+            maxWidth = dp(174)
+            setPadding(dp(5), dp(2), dp(5), dp(3))
+            visibility = View.GONE
+        }
+        scheduleView = schedView
         orientBtn = panelButton("⇄", "가로") { togglePanelOrientation() }
 
         foldBtn = panelButton("▲", "접기") { setMinimized(!minimized) }
@@ -424,6 +437,7 @@ class ClickService : AccessibilityService() {
         foldable.dropLast(1).forEach { expandedView.addView(it) }
         expandedView.addView(foldBtn)
         expandedView.addView(infoText)
+        expandedView.addView(schedView)
 
         panelParams = overlayParams(0, resources.displayMetrics.heightPixels / 4)
         makeDraggable(handle, expandedView, panelParams)
@@ -466,6 +480,9 @@ class ClickService : AccessibilityService() {
                 else LinearLayout.LayoutParams(btnW, dp(28))
                 infoText -> if (horizontal) LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnH)
                 else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT)
+                scheduleView -> LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
                 else -> LinearLayout.LayoutParams(btnW, btnH)
             }
         }
@@ -473,12 +490,15 @@ class ClickService : AccessibilityService() {
         orientBtn.text = if (horizontal) buttonText("⇅", "세로") else buttonText("⇄", "가로")
     }
 
-    /** 패널을 접거나 펼친다. 같은 버튼을 다시 누르면 반대로 동작. 실행 중이 아니면 마커도 함께 숨긴다. */
+    /** 패널을 접거나 펼친다. 같은 버튼을 다시 누르면 반대로 동작. 마커 표시는 접기와 무관하게 눈 버튼 상태를 따른다. */
     private fun setMinimized(value: Boolean) {
         minimized = value
         foldable.forEach { it.visibility = if (value) View.GONE else View.VISIBLE }
-        // 접어도 시작/정지 버튼은 그대로 보이게 둬서, 접은 채로도 시작·정지할 수 있다.
-        if (value) playBtn.visibility = View.VISIBLE
+        // 접어도 시작/정지와 숨기기/보이기 버튼은 그대로 보이게 둔다 (접은 채로도 시작·정지·숨기기 가능).
+        if (value) {
+            playBtn.visibility = View.VISIBLE
+            eyeBtn?.visibility = View.VISIBLE
+        }
         foldBtn.text = if (value) buttonText("▼", "펼치기") else buttonText("▲", "접기")
         applyMarkerVisibility()
     }
@@ -491,12 +511,35 @@ class ClickService : AccessibilityService() {
     }
 
     private fun applyMarkerVisibility() {
-        // 눈 버튼으로 숨기면(markersHidden) 상태와 상관없이 마커를 감춘다.
-        val visible = (!minimized || running) && !markersHidden
+        // 마커 표시는 접기와 무관하게 눈 버튼(보이기/숨기기) 상태만 따른다.
+        // (접어도 접기 전과 같은 상태가 유지된다.)
+        val visible = !markersHidden
         markers.forEach { it.view.visibility = if (visible) View.VISIBLE else View.GONE }
         // 미리보기는 정지 상태에서 패널이 펼쳐져 있고, 숨기지 않았을 때만 보인다
         val pv = !running && !minimized && !markersHidden
         previewMarkers.forEach { it.visibility = if (pv) View.VISIBLE else View.GONE }
+        updateScheduleView()
+    }
+
+    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 패널에 보여준다. */
+    private fun updateScheduleView() {
+        val v = scheduleView ?: return
+        val sessions = config.sessions
+        if (markersHidden || sessions.isEmpty()) {
+            v.visibility = View.GONE
+            return
+        }
+        val sb = StringBuilder("⏰ 예약 세션")
+        sessions.forEachIndexed { i, s ->
+            val name = s.macro.ifEmpty { "현재" }
+            val cnt = if (s.repeats == 0) "무한" else "${s.repeats}회"
+            val h = s.startSec / 3600
+            val m = s.startSec / 60 % 60
+            val sec = s.startSec % 60
+            sb.append("\n${i + 1}. $name · $cnt · ${h}:${"%02d".format(m)}:${"%02d".format(sec)}")
+        }
+        v.text = sb.toString()
+        v.visibility = View.VISIBLE
     }
 
     /** 마커 색: 실행 중인 것은 초록, 예약 포인트는 파랑, 나머지는 빨강 */
