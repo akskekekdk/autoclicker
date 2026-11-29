@@ -4,11 +4,11 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 한 번 터치할 때 누르고 있는 시간의 초기값. 너무 짧으면 일부 앱/게임이 터치를 놓친다. */
-const val DEFAULT_TAP_DURATION_MS = 30L
+/** 한 번 터치할 때 누르고 있는 시간의 초기값(ms). 안드로이드 제스처는 최소 1ms라 0은 불가. */
+const val DEFAULT_TAP_DURATION_MS = 1L
 
 /** "새 포인트 기본 대기 시간"의 초기값 (설정 화면에서 바꿀 수 있음) */
-const val DEFAULT_DELAY_MS = 150L
+const val DEFAULT_DELAY_MS = 0L
 
 /** 실행을 멈추는 방법 */
 enum class StopMode(val label: String) {
@@ -100,11 +100,13 @@ data class Config(
     /** 실행 중 지금 누르는 포인트를 초록으로 강조 표시 (빠른 연타에서 깜빡여 보일 수 있음) */
     var highlightRun: Boolean = true,
     /** 최고 속도 모드: 속도 제한(묶음 사이 쉼)을 없앤다. 정지 버튼이 느려지니 볼륨 키로 정지 */
-    var maxSpeed: Boolean = false,
+    var maxSpeed: Boolean = true,
     /** 밀기 진단: 밀기 제스처가 완료/취소/전송실패인지 토스트로 표시 (문제 원인 파악용) */
     var swipeDebug: Boolean = false,
     /** 매크로 전체를 이 시간(초) 동안 반복 실행하고 멈춘다. 0 = 사용 안 함(횟수/분 제한을 따름). */
     var maxRunSeconds: Int = 0,
+    /** 빠른 기본값(최고 속도·대기 0·누르는 시간 1)을 기존 설정에 한 번 적용했는지 */
+    var fastDefaultsApplied: Boolean = false,
 )
 
 object Store {
@@ -115,12 +117,22 @@ object Store {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun load(ctx: Context): Config {
-        val raw = prefs(ctx).getString(KEY, null) ?: return Config()
-        return try {
+        // 새 설치는 이미 빠른 기본값이므로 마이그레이션 표시만 해 둔다(이후 사용자가 끄면 유지)
+        val raw = prefs(ctx).getString(KEY, null) ?: return Config().also { it.fastDefaultsApplied = true }
+        val cfg = try {
             fromJson(JSONObject(raw))
         } catch (e: Exception) {
             Config()
         }
+        // 빠른 기본값을 기존 사용자 설정에 한 번만 적용한다 (이후엔 사용자가 자유롭게 바꿀 수 있음)
+        if (!cfg.fastDefaultsApplied) {
+            cfg.maxSpeed = true
+            cfg.defaultDelayMs = 0
+            cfg.tapDurationMs = 1
+            cfg.fastDefaultsApplied = true
+            save(ctx, cfg)
+        }
+        return cfg
     }
 
     fun save(ctx: Context, cfg: Config) {
@@ -227,6 +239,7 @@ object Store {
             o.optBoolean("maxSpeed", false),
             o.optBoolean("swipeDebug", false),
             o.optInt("maxRunSeconds", 0).coerceAtLeast(0),
+            o.optBoolean("fastDefaultsApplied", false),
         )
     }
 
@@ -264,5 +277,6 @@ object Store {
             .put("maxSpeed", cfg.maxSpeed)
             .put("swipeDebug", cfg.swipeDebug)
             .put("maxRunSeconds", cfg.maxRunSeconds)
+            .put("fastDefaultsApplied", cfg.fastDefaultsApplied)
     }
 }
