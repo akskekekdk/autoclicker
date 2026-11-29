@@ -28,7 +28,8 @@ enum class Action(val label: String, val arrow: String) {
 }
 
 /** 예약 세션: ▶을 누르고 startSec초 뒤에 매크로 전체를 repeats번 반복 실행 */
-data class RunSession(var startSec: Int = 0, var repeats: Int = 1)
+/** 예약 세션 하나: startSec 뒤에 macro(빈 문자열=현재 매크로)를 repeats회 실행한다. */
+data class RunSession(var startSec: Int = 0, var repeats: Int = 1, var macro: String = "")
 
 const val DEFAULT_SWIPE_DP = 300
 const val DEFAULT_SWIPE_MS = 400L
@@ -218,7 +219,7 @@ object Store {
                 val a = o.optJSONArray("sessions") ?: JSONArray()
                 MutableList(a.length()) { i ->
                     val so = a.getJSONObject(i)
-                    RunSession(so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(1))
+                    RunSession(so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(1), so.optString("macro", ""))
                 }
             },
             o.optInt("keepAliveSec", 0).coerceAtLeast(0),
@@ -256,7 +257,7 @@ object Store {
             .put("startDelaySec", cfg.startDelaySec)
             .put("endMacro", cfg.endMacro)
             .put("sessions", JSONArray().apply {
-                cfg.sessions.forEach { put(JSONObject().put("startSec", it.startSec).put("repeats", it.repeats)) }
+                cfg.sessions.forEach { put(JSONObject().put("startSec", it.startSec).put("repeats", it.repeats).put("macro", it.macro)) }
             })
             .put("keepAliveSec", cfg.keepAliveSec)
             .put("highlightRun", cfg.highlightRun)

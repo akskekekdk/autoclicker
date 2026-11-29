@@ -32,6 +32,8 @@ class SettingsActivity : Activity() {
     private lateinit var sessionsBox: LinearLayout
     private val sessionRows = mutableListOf<Triple<EditText, EditText, EditText>>() // 시, 분, 초
     private val sessionRepeatEdits = mutableListOf<EditText>()
+    // 세션별 매크로 이름(패널 '예약'에서 지정). 설정 화면에선 보존만 한다.
+    private val sessionMacros = mutableListOf<String>()
     private lateinit var keepAliveEdit: EditText
     private lateinit var startHoursEdit: EditText
     private lateinit var startMinutesEdit: EditText
@@ -272,7 +274,8 @@ class SettingsActivity : Activity() {
         sessionsBox.removeAllViews()
         sessionRows.clear()
         sessionRepeatEdits.clear()
-        config.sessions.forEach { addSessionRow(it.startSec / 3600, it.startSec / 60 % 60, it.startSec % 60, it.repeats) }
+        sessionMacros.clear()
+        config.sessions.forEach { addSessionRow(it.startSec / 3600, it.startSec / 60 % 60, it.startSec % 60, it.repeats, it.macro) }
         keepAliveEdit.setText(config.keepAliveSec.toString())
         startHoursEdit.setText((config.startDelaySec / 3600).toString())
         startMinutesEdit.setText((config.startDelaySec / 60 % 60).toString())
@@ -365,35 +368,42 @@ class SettingsActivity : Activity() {
     }
 
     /** 입력값을 검증해 저장. 잘못된 값이 있으면 false. */
-    private fun addSessionRow(h: Int, m: Int, s: Int, repeats: Int) {
+    private fun addSessionRow(h: Int, m: Int, s: Int, repeats: Int, macro: String = "") {
         val he = numberEdit().apply { setText(h.toString()) }
         val me = numberEdit().apply { setText(m.toString()) }
         val se = numberEdit().apply { setText(s.toString()) }
         val re = numberEdit().apply { setText(repeats.toString()) }
         sessionRows.add(Triple(he, me, se))
         sessionRepeatEdits.add(re)
+        sessionMacros.add(macro)
         lateinit var row: LinearLayout
         val del = Button(this).apply {
             text = "삭제"
             setOnClickListener {
                 val idx = sessionRows.indexOfFirst { it.first === he }
                 if (idx >= 0) {
-                    sessionRows.removeAt(idx); sessionRepeatEdits.removeAt(idx)
+                    sessionRows.removeAt(idx); sessionRepeatEdits.removeAt(idx); sessionMacros.removeAt(idx)
                 }
                 sessionsBox.removeView(row)
             }
         }
         row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            listOf(he to "시", me to "분", se to "초").forEach { (e, u) ->
-                addView(e, LinearLayout.LayoutParams(dp(42), LinearLayout.LayoutParams.WRAP_CONTENT))
-                addView(TextView(this@SettingsActivity).apply { text = u })
-            }
-            addView(TextView(this@SettingsActivity).apply { text = "  " })
-            addView(re, LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(TextView(this@SettingsActivity).apply { text = "회 " })
-            addView(del)
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@SettingsActivity).apply {
+                text = "매크로: " + macro.ifEmpty { "현재" } + "  (매크로 지정은 패널 ⏰ 예약에서)"
+            })
+            addView(LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                listOf(he to "시", me to "분", se to "초").forEach { (e, u) ->
+                    addView(e, LinearLayout.LayoutParams(dp(42), LinearLayout.LayoutParams.WRAP_CONTENT))
+                    addView(TextView(this@SettingsActivity).apply { text = u })
+                }
+                addView(TextView(this@SettingsActivity).apply { text = "  " })
+                addView(re, LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.WRAP_CONTENT))
+                addView(TextView(this@SettingsActivity).apply { text = "회 " })
+                addView(del)
+            })
         }
         sessionsBox.addView(row)
     }
@@ -452,7 +462,7 @@ class SettingsActivity : Activity() {
                 Toast.makeText(this, "예약 세션: 시간은 0 이상, 횟수는 1 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
                 return false
             }
-            newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rep))
+            newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rep, sessionMacros.getOrNull(i) ?: ""))
         }
         newSessions.sortBy { it.startSec }
         latest.sessions = newSessions

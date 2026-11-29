@@ -137,6 +137,10 @@ class ClickService : AccessibilityService() {
     private var endPhase = false
     /** 종료 매크로 실행 동안 보관해 둔 원래(본) 매크로 설정 */
     private var savedConfig: Config? = null
+    /** 예약 세션 실행 중 보관하는 원래(본) 매크로. 세션마다 config를 해당 매크로로 바꾸므로 끝/정지 때 되돌린다. */
+    private var baseConfig: Config? = null
+    /** 실행 시작 시점에 고정한 예약 세션 목록 (세션마다 config가 바뀌어도 일정은 그대로 참조) */
+    private var scheduleSessions: List<RunSession> = emptyList()
     /** 기본 순서에 들어가는 포인트 번호들 (예약 포인트 제외). index는 이 목록의 위치 */
     private var mainIdx: List<Int> = emptyList()
     private var index = 0
@@ -901,7 +905,7 @@ class ClickService : AccessibilityService() {
         if (!::infoText.isInitialized) return
         infoText.text = if (running && startAt > 0) {
             val sec = ((startAt - SystemClock.uptimeMillis()).coerceAtLeast(0) + 999) / 1000
-            val head = if (config.sessions.isNotEmpty()) "${sessionIdx + 1}번 세션까지" else "시작까지"
+            val head = if (scheduleSessions.isNotEmpty() || config.sessions.isNotEmpty()) "${sessionIdx + 1}번 세션까지" else "시작까지"
             "$head\n${formatSec(sec.toInt())}"
         } else if (running) {
             val total = if (activeRepeat == 0) "∞" else activeRepeat.toString()
@@ -1056,13 +1060,28 @@ class ClickService : AccessibilityService() {
 
         val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
         // 각 세션 행의 입력칸을 들고 있다가 저장할 때 읽는다
-        data class Row(val view: View, val h: EditText, val m: EditText, val s: EditText, val rep: EditText)
+        data class Row(val view: View, val h: EditText, val m: EditText, val s: EditText, val rep: EditText, val macro: () -> String)
         val rows = mutableListOf<Row>()
-        fun addRow(startSec: Int, repeats: Int) {
+        fun addRow(startSec: Int, repeats: Int, macroName: String) {
             val h = numberInput(startSec / 3600, 40)
             val m = numberInput(startSec / 60 % 60, 40)
             val s = numberInput(startSec % 60, 40)
             val rep = numberInput(repeats, 44)
+            var macroSel = macroName
+            val macroBtn = android.widget.Button(theme)
+            macroBtn.text = "매크로: " + macroSel.ifEmpty { "현재" }
+            macroBtn.setOnClickListener {
+                val names = Store.macroNames(this@ClickService)
+                val items = (listOf("현재 매크로") + names).toTypedArray()
+                overlayDialog(
+                    AlertDialog.Builder(theme)
+                        .setTitle("이 세션에 실행할 매크로")
+                        .setItems(items) { _, which ->
+                            macroSel = if (which == 0) "" else items[which]
+                            macroBtn.text = "매크로: " + macroSel.ifEmpty { "현재" }
+                        }
+                ).show()
+            }
             lateinit var row: LinearLayout
             val del = TextView(theme).apply {
                 text = "  ✕"
@@ -1070,7 +1089,8 @@ class ClickService : AccessibilityService() {
             }
             row = LinearLayout(theme).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, dp(6), 0, dp(6))
+                setPadding(0, dp(6), 0, dp(10))
+                addView(macroBtn)
                 addView(LinearLayout(theme).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -1082,10 +1102,10 @@ class ClickService : AccessibilityService() {
                     addView(rep); addView(small("회 반복   ")); addView(del)
                 })
             }
-            rows.add(Row(row, h, m, s, rep))
+            rows.add(Row(row, h, m, s, rep) { macroSel })
             rowsBox.addView(row)
         }
-        config.sessions.forEach { addRow(it.startSec, it.repeats) }
+        config.sessions.forEach { addRow(it.startSec, it.repeats, it.macro) }
 
         val keepAlive = numberInput(config.keepAliveSec, 56)
         // 종료 매크로 선택
@@ -1107,7 +1127,7 @@ class ClickService : AccessibilityService() {
         val addBtn = TextView(theme).apply {
             text = "＋ 세션 추가"
             setPadding(0, dp(8), 0, dp(8))
-            setOnClickListener { addRow(0, 0) }
+            setOnClickListener { addRow(0, 1, "") }
         }
         val box = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
@@ -1119,7 +1139,7 @@ class ClickService : AccessibilityService() {
             })
             addView(endMacroBtn)
             addView(small("눌러서 '없음' 또는 미리 저장해 둔 매크로를 고릅니다. 💾 '현재 상태 저장'을 누르면 매크로에 함께 저장됩니다.\n"))
-            addView(small("\n예약 세션 (여러 시간에 나눠 실행) — ▶을 누른 시점 기준으로 정한 시간에 매크로를 '횟수'만큼 실행합니다. 세션이 없으면 바로 실행됩니다."))
+            addView(small("\n예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간 뒤에 '횟수'만큼 실행합니다. '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
             addView(rowsBox)
             addView(addBtn)
             addView(small("대기 중 유지 탭 간격 (초, 0=끔). 대기 동안 1번 포인트를 눌러 게임이 끊기는 것을 막습니다. (모든 매크로 공통)"))
@@ -1144,7 +1164,7 @@ class ClickService : AccessibilityService() {
                             Toast.makeText(this, "시간은 0 이상, 횟수는 1 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
                             return@setPositiveButton
                         }
-                        newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rp))
+                        newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rp, r.macro()))
                     }
                     newSessions.sortBy { it.startSec }
                     val ka = keepAlive.text.toString().ifBlank { "0" }.toIntOrNull()
@@ -1310,7 +1330,9 @@ class ClickService : AccessibilityService() {
         setScreenDimHint(true)
         runBaseAt = SystemClock.uptimeMillis()
         if (config.sessions.isNotEmpty()) {
-            // 예약 세션 모드: 각 세션 시각에 매크로를 그 횟수만큼 실행 (시작 대기 설정은 무시)
+            // 예약 세션 모드: 각 세션 시각에 (세션이 지정한) 매크로를 그 횟수만큼 실행 (시작 대기 설정은 무시)
+            baseConfig = config
+            scheduleSessions = config.sessions.toList()
             sessionIdx = 0
             waitForSession()
         } else if (config.startDelaySec > 0) {
@@ -1326,32 +1348,55 @@ class ClickService : AccessibilityService() {
         }
     }
 
-    /** 다음 예약 세션 시각까지 기다렸다가 매크로를 실행한다. 세션을 모두 마치면 정지. */
+    /** 다음 예약 세션 시각까지 기다렸다가 그 세션의 매크로를 실행한다. 세션을 모두 마치면 정지. */
     private fun waitForSession() {
         removeTouchCatchers() // 대기 중에는 화면을 자유롭게 쓸 수 있게 한다
         acquireWakeLock(bright = false)
         setScreenDimHint(true)
         handler.removeCallbacksAndMessages(null)
-        if (sessionIdx >= config.sessions.size) {
+        if (sessionIdx >= scheduleSessions.size) {
+            baseConfig?.let { config = it; rebuildMarkers() } // 종료 매크로 판단은 본 매크로 기준
             finishOrEndMacro("예약 세션을 모두 마쳤습니다")
             return
         }
-        val s = config.sessions[sessionIdx]
-        activeRepeat = s.repeats
+        val s = scheduleSessions[sessionIdx]
         startAt = runBaseAt + s.startSec * 1000L
         if (SystemClock.uptimeMillis() >= startAt) {
             startAt = 0L
+            applySessionMacro(s)
+            activeRepeat = s.repeats
             beginRun()
         } else {
+            // 대기 중에는 본 매크로 마커를 보여준다
+            baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
             updateInfo()
             scheduleStartCountdown()
             scheduleKeepAlive()
         }
     }
 
+    /** 세션이 지정한 매크로를 config에 올린다 (빈 이름이거나 없으면 본 매크로). */
+    private fun applySessionMacro(s: RunSession) {
+        val base = baseConfig ?: config
+        if (s.macro.isNotEmpty() && s.macro in Store.macroNames(this)) {
+            val c = Store.load(this)
+            if (Store.applyMacro(this, s.macro, c)) {
+                c.sessions.clear() // 세션 안의 매크로가 또 예약을 돌리지 않게
+                c.endMacro = ""
+                c.startDelaySec = 0
+                config = c
+            } else {
+                config = base
+            }
+        } else {
+            config = base
+        }
+        rebuildMarkers()
+    }
+
     /** 한 번의 실행(일반 또는 예약 세션 하나)이 끝났을 때. 세션이 남았으면 다음으로, 아니면 정지. */
     private fun onRunDone(message: String) {
-        if (config.sessions.isNotEmpty()) {
+        if (scheduleSessions.isNotEmpty()) {
             sessionIdx++
             waitForSession()
         } else {
@@ -1583,7 +1628,13 @@ class ClickService : AccessibilityService() {
             savedConfig = null
             endPhase = false
             rebuildMarkers()
+        } else if (baseConfig != null && config !== baseConfig) {
+            // 예약 세션 중 다른 매크로를 올려둔 상태면 본 매크로로 되돌린다
+            config = baseConfig!!
+            rebuildMarkers()
         }
+        baseConfig = null
+        scheduleSessions = emptyList()
         stoppedAt = SystemClock.uptimeMillis()
         if (::playBtn.isInitialized) playBtn.text = buttonText("▶", "시작")
         markers.forEachIndexed { k, m -> m.view.background = markerBackground(false, isScheduled(k), config.points.getOrNull(k)?.ending == true) }
