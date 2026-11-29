@@ -79,6 +79,8 @@ class ClickService : AccessibilityService() {
         private const val BATCH_WINDOW_FAST_MS = 1000L
         /** 최고 속도 모드에서 터치 누르는 시간의 상한(ms). 길게 눌러 생기는 병목을 없앤다. */
         private const val FAST_TAP_MS = 5L
+        /** 서로 다른 위치의 포인트로 넘어갈 때 두는 최소 간격(ms). 너무 빠르면 게임이 둘째 터치를 놓친다. */
+        private const val MIN_DISTINCT_TAP_MS = 35L
         /**
          * 정지 후 이 시간 동안은 마커가 터치를 받지 않는다. 이미 보낸 묶음의 남은 터치가
          * 마커에 닿아 설정 창이 열리는 것을 막는다 (묶음 길이 + 여유).
@@ -1993,6 +1995,16 @@ class ClickService : AccessibilityService() {
                         } else {
                             gap += jitter(config.loopDelayMs, point.randomPercent)
                             setCycle(mainIdx)
+                        }
+                    }
+                    // 다른 '위치'의 포인트로 넘어가면, 게임이 각 터치를 따로 인식하도록 최소 간격을 둔다.
+                    // (같은 위치 연타는 그대로 빠르게 — 연타 속도는 영향 없음)
+                    if (!finished) {
+                        val nextPi = cycleSteps.getOrNull(index)?.first
+                        if (nextPi != null) {
+                            val cur = config.points[pi]
+                            val nxt = config.points[nextPi]
+                            if (nxt.x != cur.x || nxt.y != cur.y) gap = gap.coerceAtLeast(MIN_DISTINCT_TAP_MS)
                         }
                     }
                 }
