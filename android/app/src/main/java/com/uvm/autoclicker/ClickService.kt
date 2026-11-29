@@ -150,6 +150,8 @@ class ClickService : AccessibilityService() {
     private var wakeLock: PowerManager.WakeLock? = null
     /** 현재 포인트를 이번 바퀴에서 몇 번 터치했는지 */
     private var tapRepeat = 0
+    /** 시간 기반 반복 포인트가 시작된 실제 시각(uptime). 0 = 아직 시작 안 함 */
+    private var pointStartAt = 0L
     /** 이번 바퀴에 실행할 포인트 목록: (포인트번호, 실제 터치할지). 그룹·확률이 반영되어 있다. */
     private var cycleSteps: List<Pair<Int, Boolean>> = emptyList()
     /** cycleSteps 와 같은 길이. 각 단계가 속한 그룹 번호(0=그룹 아님, 1↑=각 묶음 고유번호).
@@ -482,7 +484,11 @@ class ClickService : AccessibilityService() {
             }
         }
         val base = if (point.action == Action.TAP) "${point.delayMs}" else "${point.action.arrow}${point.delayMs}"
-        val withTaps = if (point.taps > 1) "$base×${point.taps}" else base
+        val withTaps = when {
+            point.repeatSec > 0 -> "$base⏱${point.repeatSec}s"
+            point.taps > 1 -> "$base×${point.taps}"
+            else -> base
+        }
         val detail = if (point.chance < 100) "$withTaps\n${point.chance}%" else withTaps
         return SpannableString("$label\n$detail").apply {
             setSpan(RelativeSizeSpan(0.55f), n, length, 0)
@@ -590,6 +596,7 @@ class ClickService : AccessibilityService() {
         val swipeMsInput = numberInput(point.swipeMs)
         val chanceInput = numberInput(point.chance)
         val randomInput = numberInput(point.randomPercent)
+        val repeatSecInput = numberInput(point.repeatSec)
         val groupSizeInput = numberInput(point.groupSize)
         val groupRepeatInput = numberInput(point.groupRepeat)
         // 시/분/초 입력 한 줄
@@ -666,6 +673,8 @@ class ClickService : AccessibilityService() {
             addView(delayInput)
             addView(label("연속 반복 횟수"))
             addView(tapsInput)
+            addView(label("또는 N초 동안 반복 (0 = 위 '횟수'대로. 1 이상이면 그 시간 동안 이 포인트를 계속 실행)"))
+            addView(repeatSecInput)
             addView(label("실행 확률 (%, 100 = 항상)"))
             addView(chanceInput)
             addView(label("랜덤 딜레이 ±% (0 = 끔. 예: 30이면 대기 100ms가 70~130ms로 매번 달라짐)"))
@@ -797,6 +806,7 @@ class ClickService : AccessibilityService() {
                     point.swipeMs = swipeMs
                     point.chance = chance
                     point.randomPercent = (randomInput.text.toString().toIntOrNull() ?: 0).coerceIn(0, 100)
+                    point.repeatSec = (repeatSecInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
                     point.ending = endingCheck.isChecked
                     point.scheduled = scheduledCheck.isChecked
                     point.startSec = startSec
@@ -977,24 +987,56 @@ class ClickService : AccessibilityService() {
             setText(config.repeat.toString())
             setSelectAllOnFocus(true)
         }
+        // 시간 동안 반복: 시/분/초 입력
+        fun timeField(v: Int) = EditText(theme).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setText(v.toString())
+            setSelectAllOnFocus(true)
+        }
+        val hIn = timeField(config.maxRunSeconds / 3600)
+        val mIn = timeField(config.maxRunSeconds / 60 % 60)
+        val sIn = timeField(config.maxRunSeconds % 60)
+        val timeRow = LinearLayout(theme).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            listOf(hIn to "시", mIn to "분", sIn to "초").forEach { (e, u) ->
+                addView(e, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(TextView(theme).apply { text = "$u " })
+            }
+        }
         val box = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
             addView(TextView(theme).apply { text = "매크로 한 바퀴를 몇 번 반복할지 (0 = 무한)" })
             addView(input)
+            addView(TextView(theme).apply {
+                text = "또는 이 시간 동안 반복 (0이 아니면 횟수와 상관없이 이 시간이 지나면 정지)"
+                setPadding(0, dp(14), 0, dp(2))
+            })
+            addView(timeRow)
         }
         overlayDialog(
             AlertDialog.Builder(theme)
-                .setTitle("전체 반복 횟수")
+                .setTitle("전체 반복")
                 .setView(box)
                 .setPositiveButton("저장") { _, _ ->
                     val rp = input.text.toString().ifBlank { "0" }.toIntOrNull()
-                    if (rp == null || rp < 0) {
+                    val h = hIn.text.toString().ifBlank { "0" }.toIntOrNull()
+                    val m = mIn.text.toString().ifBlank { "0" }.toIntOrNull()
+                    val s = sIn.text.toString().ifBlank { "0" }.toIntOrNull()
+                    if (rp == null || rp < 0 || h == null || m == null || s == null || h < 0 || m < 0 || s < 0) {
                         Toast.makeText(this, "0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
                     } else {
                         config.repeat = rp
+                        config.maxRunSeconds = h * 3600 + m * 60 + s
                         Store.save(this, config)
-                        Toast.makeText(this, if (rp == 0) "무한 반복" else "$rp 회 반복", Toast.LENGTH_SHORT).show()
+                        val msg = when {
+                            config.maxRunSeconds > 0 -> "${h}시 ${m}분 ${s}초 동안 반복"
+                            rp == 0 -> "무한 반복"
+                            else -> "$rp 회 반복"
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
                 .setNegativeButton("취소", null)
@@ -1394,6 +1436,7 @@ class ClickService : AccessibilityService() {
         setScreenDimHint(false)
         index = 0
         tapRepeat = 0
+        pointStartAt = 0L
         cycle = 0
         mainIdx = config.points.indices.filter { !config.points[it].scheduled && !config.points[it].ending }
         endingIdx = config.points.indices.filter { config.points[it].ending && !config.points[it].scheduled }
@@ -1405,11 +1448,9 @@ class ClickService : AccessibilityService() {
         // 마커 중심 = 포인트 좌표(화면 좌표)이므로 그대로 터치 지점이 된다.
         targets = config.points.map { floatArrayOf(it.x.toFloat(), it.y.toFloat()) }
         if (config.stopMode != StopMode.BUTTON_ONLY) addTouchCatchers()
-        runEndAt = if (config.maxRunMinutes > 0) {
-            SystemClock.uptimeMillis() + config.maxRunMinutes * 60_000L
-        } else {
-            0L
-        }
+        // 매크로 전체 실행 시간 제한: '시간 동안 반복'(초)이 있으면 그것을, 없으면 설정의 분 제한을 쓴다
+        val limitSec = if (config.maxRunSeconds > 0) config.maxRunSeconds else config.maxRunMinutes * 60
+        runEndAt = if (limitSec > 0) SystemClock.uptimeMillis() + limitSec * 1000L else 0L
         updateInfo()
         if (runEndAt > 0) scheduleTimeCheck()
         // 감지층·마커 창이 자리잡기 전 첫 터치가 묻히지 않도록 아주 잠깐 뒤에 시작
@@ -1709,6 +1750,7 @@ class ClickService : AccessibilityService() {
             setCycle(endingIdx)
             index = 0
             tapRepeat = 0
+            pointStartAt = 0L
             return cycleSteps.isEmpty()
         }
         return true
@@ -1806,8 +1848,8 @@ class ClickService : AccessibilityService() {
                     point.swipeMs
                 }
             }
-            // 예약 포인트는 자기 확률로, 기본 순서는 이미 정해진 값(cycleSteps)으로 터치 여부를 정한다.
-            val doTap = if (timed) point.chance >= 100 || Random.nextInt(100) < point.chance
+            // 예약 포인트·시간반복 포인트는 매번 자기 확률로, 기본 순서는 정해진 값(cycleSteps)으로 터치 여부를 정한다.
+            val doTap = if (timed || point.repeatSec > 0) point.chance >= 100 || Random.nextInt(100) < point.chance
                         else cycleSteps[index].second
             if (doTap && point.action == Action.BACK) {
                 // 뒤로가기: 제스처가 아니라 전역 동작으로 수행한다. 단독 묶음으로 분리된다.
@@ -1837,8 +1879,16 @@ class ClickService : AccessibilityService() {
             } else {
                 // 다음 터치 위치로 진행하고, 이번 터치 뒤의 대기 시간을 구한다
                 tapRepeat++
-                if (tapRepeat >= point.taps) {
+                // 시간 기반 반복이면 정한 시간이 지날 때까지 이 포인트를 계속 누른다
+                val advance = if (point.repeatSec > 0) {
+                    if (pointStartAt == 0L) pointStartAt = now + t
+                    (now + t) - pointStartAt >= point.repeatSec * 1000L
+                } else {
+                    tapRepeat >= point.taps
+                }
+                if (advance) {
                     tapRepeat = 0
+                    pointStartAt = 0L
                     index++
                     if (index >= cycleSteps.size) {
                         index = 0

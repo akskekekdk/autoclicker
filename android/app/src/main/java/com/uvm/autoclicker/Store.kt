@@ -66,6 +66,8 @@ data class ClickPoint(
     var ending: Boolean = false,
     /** 이 포인트의 대기 시간을 ±이 퍼센트만큼 무작위로 흔든다 (0 = 끔). 매크로마다 따로 저장된다. */
     var randomPercent: Int = 0,
+    /** 이 포인트를 '연속 반복 횟수' 대신 이 시간(초) 동안 반복한다. 0 = 횟수(taps)를 사용. */
+    var repeatSec: Int = 0,
 )
 
 data class Config(
@@ -100,6 +102,8 @@ data class Config(
     var maxSpeed: Boolean = false,
     /** 밀기 진단: 밀기 제스처가 완료/취소/전송실패인지 토스트로 표시 (문제 원인 파악용) */
     var swipeDebug: Boolean = false,
+    /** 매크로 전체를 이 시간(초) 동안 반복 실행하고 멈춘다. 0 = 사용 안 함(횟수/분 제한을 따름). */
+    var maxRunSeconds: Int = 0,
 )
 
 object Store {
@@ -158,6 +162,7 @@ object Store {
         cfg.repeat = m.repeat
         cfg.loopDelayMs = m.loopDelayMs
         cfg.maxRunMinutes = m.maxRunMinutes
+        cfg.maxRunSeconds = m.maxRunSeconds
         cfg.tapDurationMs = m.tapDurationMs
         cfg.startDelaySec = m.startDelaySec
         cfg.endMacro = m.endMacro
@@ -189,6 +194,7 @@ object Store {
                 p.optInt("groupRepeat", 1).coerceAtLeast(1),
                 p.optBoolean("ending", false),
                 p.optInt("randomPercent", 0).coerceIn(0, 100),
+                p.optInt("repeatSec", 0).coerceAtLeast(0),
             )
         }
         return Config(
@@ -219,6 +225,7 @@ object Store {
             o.optBoolean("highlightRun", true),
             o.optBoolean("maxSpeed", false),
             o.optBoolean("swipeDebug", false),
+            o.optInt("maxRunSeconds", 0).coerceAtLeast(0),
         )
     }
 
@@ -233,6 +240,7 @@ object Store {
                     .put("intervalSec", it.intervalSec).put("durationSec", it.durationSec)
                     .put("groupSize", it.groupSize).put("groupRepeat", it.groupRepeat)
                     .put("ending", it.ending).put("randomPercent", it.randomPercent)
+                    .put("repeatSec", it.repeatSec)
             )
         }
         return JSONObject()
@@ -254,5 +262,6 @@ object Store {
             .put("highlightRun", cfg.highlightRun)
             .put("maxSpeed", cfg.maxSpeed)
             .put("swipeDebug", cfg.swipeDebug)
+            .put("maxRunSeconds", cfg.maxRunSeconds)
     }
 }
