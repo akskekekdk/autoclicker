@@ -143,6 +143,10 @@ class ClickService : AccessibilityService() {
     private var baseConfig: Config? = null
     /** 실행 시작 시점에 고정한 예약 세션 목록 (세션마다 config가 바뀌어도 일정은 그대로 참조) */
     private var scheduleSessions: List<RunSession> = emptyList()
+    /** 각 예약 세션의 절대 실행 시각(uptime). ▶을 누른 시점 + startSec */
+    private var sessionFireAt: LongArray = LongArray(0)
+    /** 실행 세대 번호. beginRun마다 증가시켜, 선점 시 옛 실행 루프를 무시한다. */
+    private var runEpoch = 0
     /** 기본 순서에 들어가는 포인트 번호들 (예약 포인트 제외). index는 이 목록의 위치 */
     private var mainIdx: List<Int> = emptyList()
     private var index = 0
@@ -907,7 +911,7 @@ class ClickService : AccessibilityService() {
         if (!::infoText.isInitialized) return
         infoText.text = if (running && startAt > 0) {
             val sec = ((startAt - SystemClock.uptimeMillis()).coerceAtLeast(0) + 999) / 1000
-            val head = if (scheduleSessions.isNotEmpty() || config.sessions.isNotEmpty()) "${sessionIdx + 1}번 세션까지" else "시작까지"
+            val head = if (scheduleSessions.isNotEmpty()) "${sessionIdx + 2}번 세션까지" else "시작까지"
             "$head\n${formatSec(sec.toInt())}"
         } else if (running) {
             val total = if (activeRepeat == 0) "∞" else activeRepeat.toString()
@@ -1141,7 +1145,7 @@ class ClickService : AccessibilityService() {
             })
             addView(endMacroBtn)
             addView(small("눌러서 '없음' 또는 미리 저장해 둔 매크로를 고릅니다. 💾 '현재 상태 저장'을 누르면 매크로에 함께 저장됩니다.\n"))
-            addView(small("\n예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간 뒤에 '횟수'만큼 실행합니다. '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
+            addView(small("\n예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간에 실행합니다. 다음 세션 시간이 되면 앞 매크로가 실행 중이어도 끊고 그 매크로로 바꿉니다(선점). '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
             addView(rowsBox)
             addView(addBtn)
             addView(small("대기 중 유지 탭 간격 (초, 0=끔). 대기 동안 1번 포인트를 눌러 게임이 끊기는 것을 막습니다. (모든 매크로 공통)"))
@@ -1332,11 +1336,14 @@ class ClickService : AccessibilityService() {
         setScreenDimHint(true)
         runBaseAt = SystemClock.uptimeMillis()
         if (config.sessions.isNotEmpty()) {
-            // 예약 세션 모드: 각 세션 시각에 (세션이 지정한) 매크로를 그 횟수만큼 실행 (시작 대기 설정은 무시)
+            // 예약 세션 모드: 각 세션의 '절대 시각'(▶ 기준)에 그 매크로를 실행한다.
+            // 다음 세션 시각이 되면 앞 매크로가 실행 중이라도 끊고(선점) 바로 그 매크로로 바꾼다.
             baseConfig = config
             scheduleSessions = config.sessions.toList()
-            sessionIdx = 0
-            waitForSession()
+            sessionFireAt = LongArray(scheduleSessions.size) { runBaseAt + scheduleSessions[it].startSec * 1000L }
+            sessionIdx = -1
+            advanceSession()
+            scheduleSessionTick()
         } else if (config.startDelaySec > 0) {
             // 시작 대기: 이 동안은 화면을 자유롭게 쓸 수 있고, 시간이 되면 매크로를 시작한다 (■로 취소)
             activeRepeat = config.repeat
@@ -1350,31 +1357,47 @@ class ClickService : AccessibilityService() {
         }
     }
 
-    /** 다음 예약 세션 시각까지 기다렸다가 그 세션의 매크로를 실행한다. 세션을 모두 마치면 정지. */
-    private fun waitForSession() {
-        removeTouchCatchers() // 대기 중에는 화면을 자유롭게 쓸 수 있게 한다
-        acquireWakeLock(bright = false)
-        setScreenDimHint(true)
-        handler.removeCallbacksAndMessages(null)
-        if (sessionIdx >= scheduleSessions.size) {
-            baseConfig?.let { config = it; rebuildMarkers() } // 종료 매크로 판단은 본 매크로 기준
-            finishOrEndMacro("예약 세션을 모두 마쳤습니다")
+    /** 1초마다 예약 세션 시각을 점검한다 (유휴 대기 중에도, 실행 중에도 — 선점 처리). */
+    private fun scheduleSessionTick() {
+        handler.postDelayed({
+            if (running && scheduleSessions.isNotEmpty()) {
+                advanceSession()
+                scheduleSessionTick()
+            }
+        }, 1000)
+    }
+
+    /**
+     * 지금 시각에 '실행 중이어야 할' 세션을 정해 반영한다.
+     * - 아직 첫 세션 전이면 본 매크로 마커를 보여주며 대기.
+     * - 새 세션 시각이 되면, 앞 매크로가 돌고 있어도 끊고(선점) 그 세션의 매크로를 실행.
+     */
+    private fun advanceSession() {
+        val now = SystemClock.uptimeMillis()
+        var target = -1
+        for (i in scheduleSessions.indices) if (sessionFireAt[i] <= now) target = i
+        if (target == sessionIdx) {
+            if (startAt > 0) updateInfo() // 유휴 대기 중 카운트다운 갱신
             return
         }
-        val s = scheduleSessions[sessionIdx]
-        startAt = runBaseAt + s.startSec * 1000L
-        if (SystemClock.uptimeMillis() >= startAt) {
-            startAt = 0L
-            applySessionMacro(s)
-            activeRepeat = s.repeats
-            beginRun()
-        } else {
-            // 대기 중에는 본 매크로 마커를 보여준다
+        if (target == -1) {
+            // 첫 세션 전: 본 매크로를 보여주며 대기
+            sessionIdx = -1
+            startAt = sessionFireAt.firstOrNull() ?: 0L
+            removeTouchCatchers()
             baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
+            acquireWakeLock(bright = false)
+            setScreenDimHint(true)
+            handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
             updateInfo()
-            scheduleStartCountdown()
-            scheduleKeepAlive()
+            return
         }
+        // 새 세션 시각 도달 → (실행 중이면 선점하고) 그 매크로를 실행
+        sessionIdx = target
+        startAt = 0L
+        applySessionMacro(scheduleSessions[target])
+        activeRepeat = scheduleSessions[target].repeats
+        beginRun()
     }
 
     /** 세션이 지정한 매크로를 config에 올린다 (빈 이름이거나 없으면 본 매크로). */
@@ -1399,8 +1422,20 @@ class ClickService : AccessibilityService() {
     /** 한 번의 실행(일반 또는 예약 세션 하나)이 끝났을 때. 세션이 남았으면 다음으로, 아니면 정지. */
     private fun onRunDone(message: String) {
         if (scheduleSessions.isNotEmpty()) {
-            sessionIdx++
-            waitForSession()
+            // 이 세션 매크로가 자기 반복을 다 마쳤다.
+            // 뒤에 세션이 더 있으면 그 시각까지 유휴 대기(틱이 선점 실행), 마지막이면 종료한다.
+            if (sessionIdx in 0 until scheduleSessions.size - 1) {
+                startAt = sessionFireAt[sessionIdx + 1]
+                removeTouchCatchers()
+                baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
+                acquireWakeLock(bright = false)
+                setScreenDimHint(true)
+                handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
+                updateInfo()
+            } else {
+                baseConfig?.let { config = it; rebuildMarkers() }
+                finishOrEndMacro(message)
+            }
         } else {
             finishOrEndMacro(message)
         }
@@ -1478,6 +1513,8 @@ class ClickService : AccessibilityService() {
 
     /** 실제 실행 시작: 실행 시간 제한과 예약 포인트 시각은 이때부터 센다. */
     private fun beginRun() {
+        runEpoch++ // 이전 실행 루프(선점당한 매크로)의 남은 콜백을 무효화한다
+        val epoch = runEpoch
         handler.removeCallbacks(keepAliveRunnable)
         acquireWakeLock(bright = true)
         setScreenDimHint(false)
@@ -1501,13 +1538,14 @@ class ClickService : AccessibilityService() {
         updateInfo()
         if (runEndAt > 0) scheduleTimeCheck()
         // 감지층·마커 창이 자리잡기 전 첫 터치가 묻히지 않도록 아주 잠깐 뒤에 시작
-        handler.postDelayed({ if (running) dispatchBatch() }, FIRST_TAP_DELAY_MS)
+        handler.postDelayed({ if (running && epoch == runEpoch) dispatchBatch() }, FIRST_TAP_DELAY_MS)
     }
 
     /** 실행 시간 제한: 남은 시간 표시를 갱신하고, 시간이 다 되면 정지한다. */
     private fun scheduleTimeCheck() {
+        val epoch = runEpoch
         handler.postDelayed({
-            if (!running) return@postDelayed
+            if (!running || epoch != runEpoch) return@postDelayed
             if (SystemClock.uptimeMillis() >= runEndAt) {
                 onRunDone("설정한 실행 시간이 지나 정지했습니다")
             } else {
@@ -1637,6 +1675,8 @@ class ClickService : AccessibilityService() {
         }
         baseConfig = null
         scheduleSessions = emptyList()
+        sessionFireAt = LongArray(0)
+        runEpoch++ // 남아있는 배치 콜백을 모두 무효화
         stoppedAt = SystemClock.uptimeMillis()
         if (::playBtn.isInitialized) playBtn.text = buttonText("▶", "시작")
         markers.forEachIndexed { k, m -> m.view.background = markerBackground(false, isScheduled(k), config.points.getOrNull(k)?.ending == true) }
@@ -1824,6 +1864,7 @@ class ClickService : AccessibilityService() {
      */
     private fun dispatchBatch() {
         if (!running) return
+        val epoch = runEpoch // 선점으로 새 실행이 시작되면 이 배치 체인은 멈춘다
         val now = SystemClock.uptimeMillis()
         if (activeTimed < 0) activeTimed = dueTimer(now)
         if (activeTimed < 0 && mainIdx.isEmpty()) {
@@ -1991,7 +2032,7 @@ class ClickService : AccessibilityService() {
             }
         }
         val afterBatch = {
-            if (running) {
+            if (running && epoch == runEpoch) { // 선점당했으면(옛 세대) 아무것도 하지 않는다
                 updateInfo()
                 if (finished) {
                     onRunDone("반복 완료")
