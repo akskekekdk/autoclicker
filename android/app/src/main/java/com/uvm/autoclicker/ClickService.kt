@@ -1458,7 +1458,7 @@ class ClickService : AccessibilityService() {
         applySessionMacro(scheduleSessions[target])
         activeRepeat = scheduleSessions[target].repeats
         val name = scheduleSessions[target].macro.ifEmpty { "현재 매크로" }
-        Toast.makeText(this, "${target + 1}번 세션 실행: $name", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "${target + 1}번 세션 실행: $name (${config.points.size}개 포인트, ${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})", Toast.LENGTH_LONG).show()
         beginRun()
     }
 
@@ -1577,6 +1577,7 @@ class ClickService : AccessibilityService() {
     private fun beginRun() {
         runEpoch++ // 이전 실행 루프(선점당한 매크로)의 남은 콜백을 무효화한다
         val epoch = runEpoch
+        if (config.swipeDebug) swipeToast("▶ 실행시작 e$runEpoch")
         handler.removeCallbacks(keepAliveRunnable)
         acquireWakeLock(bright = true)
         setScreenDimHint(false)
