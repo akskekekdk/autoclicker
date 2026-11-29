@@ -559,14 +559,25 @@ class ClickService : AccessibilityService() {
             return
         }
         val sb = StringBuilder("⏰ 예약 세션")
+        val now = SystemClock.uptimeMillis()
         sessions.forEachIndexed { i, s ->
             val name = s.macro.ifEmpty { "현재" }
             val cnt = if (s.repeats == 0) "무한" else "${s.repeats}회"
-            val h = s.startSec / 3600
-            val m = s.startSec / 60 % 60
-            val sec = s.startSec % 60
-            val mark = if (running && i == sessionIdx) "▶ " else ""
-            sb.append("\n$mark${i + 1}. $name · $cnt · ${h}:${"%02d".format(m)}:${"%02d".format(sec)}")
+            // 실행 중에는 '몇 초 뒤'(남은 시간)를, 정지 중에는 설정한 시각(▶ 기준)을 보여준다.
+            val timeStr = if (running && i < sessionFireAt.size) {
+                val rem = sessionFireAt[i] - now
+                when {
+                    i == sessionIdx -> "실행 중"
+                    rem > 0 -> "${formatSec(((rem + 999) / 1000).toInt())} 뒤"
+                    else -> "완료"
+                }
+            } else {
+                val h = s.startSec / 3600
+                val m = s.startSec / 60 % 60
+                val sec = s.startSec % 60
+                "${h}:${"%02d".format(m)}:${"%02d".format(sec)}"
+            }
+            sb.append("\n${i + 1}. [$timeStr] $name $cnt")
         }
         v.text = sb.toString()
         v.visibility = View.VISIBLE
@@ -1578,6 +1589,7 @@ class ClickService : AccessibilityService() {
         handler.postDelayed({
             if (running && scheduleSessions.isNotEmpty()) {
                 advanceSession()
+                updateScheduleView() // 남은 시간 카운트다운을 매초 갱신
                 scheduleSessionTick()
             }
         }, 1000)
