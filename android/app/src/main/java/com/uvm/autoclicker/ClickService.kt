@@ -1973,6 +1973,7 @@ class ClickService : AccessibilityService() {
                 if (cycleSteps.isEmpty()) { t += 200L; break }
                 continue
             }
+            var breakAfter = false // 이번 동작을 넣은 뒤 묶음을 끊을지 (다른 위치로 넘어갈 때)
             val timed = activeTimed >= 0
             val pi = if (timed) activeTimed else cycleSteps[index].first
             val point0 = config.points[pi]
@@ -2042,6 +2043,15 @@ class ClickService : AccessibilityService() {
                     // 같이 차례가 된 다음 예약 포인트를 번호 순서대로 바로 이어서 실행하고,
                     // 더 없으면 기본 순서로 돌아간다
                     activeTimed = dueTimer(now + t + duration + gap)
+                    // 다음 예약 포인트가 다른 위치면 묶음을 끊어 단독 제스처로 보낸다
+                    // (한 제스처에 묶이면 첫 터치의 화면 전환으로 둘째가 함께 취소돼 유실된다)
+                    if (activeTimed >= 0) {
+                        val nxt = config.points[activeTimed]
+                        if (nxt.x != point.x || nxt.y != point.y) {
+                            gap = gap.coerceAtLeast(MIN_DISTINCT_TAP_MS)
+                            breakAfter = true
+                        }
+                    }
                 }
             } else {
                 // 다음 터치 위치로 진행하고, 이번 터치 뒤의 대기 시간을 구한다
@@ -2067,14 +2077,19 @@ class ClickService : AccessibilityService() {
                             setCycle(mainIdx)
                         }
                     }
-                    // 다른 '위치'의 포인트로 넘어가면, 게임이 각 터치를 따로 인식하도록 최소 간격을 둔다.
-                    // (같은 위치 연타는 그대로 빠르게 — 연타 속도는 영향 없음)
+                    // 다른 '위치'의 포인트로 넘어가면, 게임이 각 터치를 따로 인식하도록 최소 간격을 두고
+                    // 이번 묶음을 여기서 끊어 '한 포인트 = 한 제스처'로 따로 보낸다.
+                    // (첫 터치가 화면을 바꾸면 시스템이 그 제스처를 취소하는데, 둘째 터치가 같은 제스처에
+                    //  묶여 있으면 함께 취소돼 안 눌리던 문제를 막는다. 같은 위치 연타는 그대로 빠르게 유지.)
                     if (!finished) {
                         val nextPi = cycleSteps.getOrNull(index)?.first
                         if (nextPi != null) {
                             val cur = config.points[pi]
                             val nxt = config.points[nextPi]
-                            if (nxt.x != cur.x || nxt.y != cur.y) gap = gap.coerceAtLeast(MIN_DISTINCT_TAP_MS)
+                            if (nxt.x != cur.x || nxt.y != cur.y) {
+                                gap = gap.coerceAtLeast(MIN_DISTINCT_TAP_MS)
+                                breakAfter = true
+                            }
                         }
                     }
                 }
@@ -2083,6 +2098,8 @@ class ClickService : AccessibilityService() {
             if (finished) break
             // 밀기를 넣었으면 여기서 묶음을 끝내 단독으로 보낸다
             if (point.action != Action.TAP) break
+            // 다른 위치의 포인트로 넘어가면 여기서 묶음을 끊어 이 터치를 단독 제스처로 보낸다
+            if (breakAfter) break
             // 예약 포인트 차례가 되면 묶음을 끊고 다음 묶음에서 실행한다
             if (!timed && dueTimer(now + t) >= 0) break
         }
