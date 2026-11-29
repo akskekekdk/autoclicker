@@ -423,7 +423,19 @@ class ClickService : AccessibilityService() {
             panelButton("－", "삭제") { removeLastPoint() }.apply {
                 setOnLongClickListener { undoDelete(); true }
             },
-            panelButton("👁", "숨기기") { toggleMarkersHidden() }.also { eyeBtn = it },
+            panelButton("👁", "숨기기") { toggleMarkersHidden() }.also { btn ->
+                eyeBtn = btn
+                // 실행 중에도 쓸 수 있게: 실행 중에는 누르는 순간 바로 토글하고 이벤트를 소비해
+                // '화면 터치 정지'로 새지 않게 한다 (정지 버튼과 같은 방식).
+                btn.setOnTouchListener { _, e ->
+                    if (running && e.actionMasked == MotionEvent.ACTION_DOWN) {
+                        toggleMarkersHidden()
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
             panelButton("🔁", "반복") { showRepeatDialog() },
             panelButton("⏰", "예약") { showScheduleDialog() },
             panelButton("💾", "매크로") { showMacroDialog() },
