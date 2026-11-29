@@ -477,6 +477,8 @@ class ClickService : AccessibilityService() {
     private fun setMinimized(value: Boolean) {
         minimized = value
         foldable.forEach { it.visibility = if (value) View.GONE else View.VISIBLE }
+        // 접어도 시작/정지 버튼은 그대로 보이게 둬서, 접은 채로도 시작·정지할 수 있다.
+        if (value) playBtn.visibility = View.VISIBLE
         foldBtn.text = if (value) buttonText("▼", "펼치기") else buttonText("▲", "접기")
         applyMarkerVisibility()
     }
