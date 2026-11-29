@@ -1113,7 +1113,7 @@ class ClickService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), 0)
             addView(TextView(theme).apply {
-                text = "■ 종료 매크로 (전체 반복이 끝난 뒤 1회 실행, 검정 원)"
+                text = "■ 종료 매크로 (전체 반복이 끝난 뒤, 그 매크로에 저장된 반복 횟수만큼 실행 · 검정 원)"
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setPadding(0, dp(4), 0, dp(4))
             })
@@ -1370,7 +1370,7 @@ class ClickService : AccessibilityService() {
         }
     }
 
-    /** 종료 매크로를 임시로 올려 한 번 실행한다. 원래 매크로는 보관했다가 끝나면 되돌린다. */
+    /** 종료 매크로를 임시로 올려 그 매크로의 반복 횟수만큼 실행한다. 원래 매크로는 보관했다가 끝나면 되돌린다. */
     private fun startEndPhase(name: String) {
         savedConfig = config
         val endCfg = Store.load(this) // 앱 전체 설정(정지 방법 등)은 그대로 쓰고 포인트/설정만 덮어쓴다
@@ -1379,7 +1379,7 @@ class ClickService : AccessibilityService() {
             Toast.makeText(this, "종료 매크로 '$name'을(를) 불러오지 못했습니다", Toast.LENGTH_SHORT).show()
             return
         }
-        endCfg.repeat = 1
+        // 반복 횟수는 종료 매크로 자체에 저장된 값을 그대로 쓴다 (0 = 무한)
         endCfg.sessions.clear()
         endCfg.startDelaySec = 0
         endCfg.endMacro = "" // 종료 매크로가 또 종료 매크로를 부르지 않게
@@ -1387,7 +1387,7 @@ class ClickService : AccessibilityService() {
         endPhase = true
         rebuildMarkers()
         runBaseAt = SystemClock.uptimeMillis()
-        activeRepeat = 1
+        activeRepeat = endCfg.repeat
         Toast.makeText(this, "종료 매크로 '$name' 실행", Toast.LENGTH_SHORT).show()
         beginRun()
     }
