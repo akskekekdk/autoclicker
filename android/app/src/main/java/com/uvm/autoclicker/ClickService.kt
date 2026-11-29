@@ -1977,6 +1977,15 @@ class ClickService : AccessibilityService() {
                     // 같이 차례가 된 다음 예약 포인트를 번호 순서대로 바로 이어서 실행하고,
                     // 더 없으면 기본 순서로 돌아간다
                     activeTimed = dueTimer(now + t + duration + gap)
+                    // 다음 예약 포인트가 다른 위치면 묶음을 끊어 단독 제스처로 보낸다
+                    // (한 제스처에 묶이면 첫 터치의 화면 전환으로 둘째가 함께 취소돼 유실된다)
+                    if (activeTimed >= 0) {
+                        val nxt = config.points[activeTimed]
+                        if (nxt.x != point.x || nxt.y != point.y) {
+                            gap = gap.coerceAtLeast(MIN_DISTINCT_TAP_MS)
+                            breakAfter = true
+                        }
+                    }
                 }
             } else {
                 // 다음 터치 위치로 진행하고, 이번 터치 뒤의 대기 시간을 구한다
