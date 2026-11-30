@@ -730,7 +730,7 @@ class ClickService : AccessibilityService() {
         }
         val normalBox = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
-            addView(label("동작 후 대기 시간 (ms)"))
+            addView(label("동작 후 대기 시간 (ms, 최소 1)"))
             addView(delayInput)
             addView(label("연속 반복 횟수"))
             addView(tapsInput)
@@ -847,12 +847,12 @@ class ClickService : AccessibilityService() {
                 val durationSec = readDuration()
                 if (startSec == null || intervalSec == null || durationSec == null) {
                     Toast.makeText(this, "예약 시간은 0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
-                } else if (delay == null || delay < 0 || taps == null || taps < 1 ||
+                } else if (delay == null || delay < 1 || taps == null || taps < 1 ||
                     dist == null || dist < 10 || swipeMs == null || swipeMs < 50 ||
                     chance == null || chance !in 0..100
                 ) {
                     Toast.makeText(
-                        this, "대기 0 이상, 횟수 1 이상, 밀기 거리 10 이상, 밀기 시간 50 이상, 확률 0~100으로 입력하세요",
+                        this, "대기 1 이상, 횟수 1 이상, 밀기 거리 10 이상, 밀기 시간 50 이상, 확률 0~100으로 입력하세요",
                         Toast.LENGTH_LONG,
                     ).show()
                 } else if (groupSizeInput.text.toString().toIntOrNull().let { it == null || it < 1 } ||
@@ -1364,6 +1364,40 @@ class ClickService : AccessibilityService() {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
+    // 사라지지 않는 진단 상자 (동작 진단 표시가 켜졌을 때 화면 위에 계속 떠서 스크린샷으로 확인 가능)
+    private var diagView: TextView? = null
+    private val diagLines = ArrayDeque<String>()
+    private fun diag(msg: String) {
+        if (!config.swipeDebug) return
+        handler.post {
+            diagLines.addLast(msg)
+            while (diagLines.size > 14) diagLines.removeFirst()
+            val v = diagView ?: TextView(this).apply {
+                setBackgroundColor(0xDD000000.toInt())
+                setTextColor(0xFFFFFFFF.toInt())
+                textSize = 11f
+                setPadding(dp(8), dp(28), dp(8), dp(8))
+                val lp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT,
+                ).apply { gravity = Gravity.TOP }
+                runCatching { wm.addView(this, lp) }
+                diagView = this
+            }
+            v.text = "［진단］\n" + diagLines.joinToString("\n")
+        }
+    }
+    private fun removeDiag() {
+        diagView?.let { v -> runCatching { wm.removeView(v) } }
+        diagView = null
+        diagLines.clear()
+    }
+
     private fun start() {
         // 승인되지 않은 기기는 실행을 막는다 (공유 대상만 사용)
         if (!License.isApproved(this)) {
@@ -1458,6 +1492,7 @@ class ClickService : AccessibilityService() {
         applySessionMacro(scheduleSessions[target])
         activeRepeat = scheduleSessions[target].repeats
         val name = scheduleSessions[target].macro.ifEmpty { "현재 매크로" }
+        diag("세션${target + 1} 시작: $name")
         Toast.makeText(this, "${target + 1}번 세션 실행: $name (${config.points.size}개 포인트, ${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})", Toast.LENGTH_LONG).show()
         beginRun()
     }
@@ -1577,7 +1612,7 @@ class ClickService : AccessibilityService() {
     private fun beginRun() {
         runEpoch++ // 이전 실행 루프(선점당한 매크로)의 남은 콜백을 무효화한다
         val epoch = runEpoch
-        if (config.swipeDebug) swipeToast("▶ 실행시작 e$runEpoch")
+        diag("▶실행시작 e$runEpoch (${config.points.size}p rep=$activeRepeat)")
         handler.removeCallbacks(keepAliveRunnable)
         acquireWakeLock(bright = true)
         setScreenDimHint(false)
@@ -1716,6 +1751,8 @@ class ClickService : AccessibilityService() {
     fun stop() {
         if (!running) return
         running = false
+        diag("■ 정지됨")
+        if (!config.swipeDebug) removeDiag()
         hideRunNotification()
         handler.removeCallbacksAndMessages(null)
         removeTouchCatchers()
@@ -2119,13 +2156,16 @@ class ClickService : AccessibilityService() {
         // 진단: 어떤 포인트가 실제로 발사되는지 번호를 띄운다 (문제 포인트 찾기용)
         if (config.swipeDebug) {
             highlights.forEach { (at, i) ->
-                handler.postDelayed({ if (running) swipeToast("${i + 1}번 실행") }, at)
+                handler.postDelayed({ if (running) diag("탭 ${i + 1}번") }, at)
             }
         }
         val afterBatch = {
-            if (running && epoch == runEpoch) { // 선점당했으면(옛 세대) 아무것도 하지 않는다
+            if (!running) { /* 정지됨 */ }
+            else if (epoch != runEpoch) diag("묶음중단: 선점됨(e$epoch→e$runEpoch)")
+            else {
                 updateInfo()
                 if (finished) {
+                    diag("반복 완료 → 종료판정")
                     onRunDone("반복 완료")
                 } else {
                     dispatchBatch()

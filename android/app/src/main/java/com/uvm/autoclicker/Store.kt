@@ -8,7 +8,7 @@ import org.json.JSONObject
 const val DEFAULT_TAP_DURATION_MS = 1L
 
 /** "새 포인트 기본 대기 시간"의 초기값 (설정 화면에서 바꿀 수 있음) */
-const val DEFAULT_DELAY_MS = 0L
+const val DEFAULT_DELAY_MS = 1L
 
 /** 실행을 멈추는 방법 */
 enum class StopMode(val label: String) {
@@ -127,7 +127,7 @@ object Store {
         // 빠른 기본값을 기존 사용자 설정에 한 번만 적용한다 (이후엔 사용자가 자유롭게 바꿀 수 있음)
         if (!cfg.fastDefaultsApplied) {
             cfg.maxSpeed = true
-            cfg.defaultDelayMs = 0
+            cfg.defaultDelayMs = 1
             cfg.tapDurationMs = 1
             cfg.fastDefaultsApplied = true
             save(ctx, cfg)
@@ -193,7 +193,7 @@ object Store {
             ClickPoint(
                 p.getInt("x"),
                 p.getInt("y"),
-                p.optLong("delayMs", DEFAULT_DELAY_MS),
+                p.optLong("delayMs", DEFAULT_DELAY_MS).coerceAtLeast(1),
                 p.optInt("taps", 1).coerceAtLeast(1),
                 Action.entries.firstOrNull { it.name == p.optString("action") } ?: Action.TAP,
                 p.optInt("swipeDp", DEFAULT_SWIPE_DP),
@@ -214,7 +214,7 @@ object Store {
             points,
             o.optInt("repeat", 0),
             o.optLong("loopDelayMs", 0),
-            o.optLong("defaultDelayMs", DEFAULT_DELAY_MS),
+            o.optLong("defaultDelayMs", DEFAULT_DELAY_MS).coerceAtLeast(1),
             run {
                 val name = o.optString("stopMode", "")
                 StopMode.entries.firstOrNull { it.name == name }

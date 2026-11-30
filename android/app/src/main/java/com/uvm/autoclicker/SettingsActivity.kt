@@ -458,10 +458,10 @@ class SettingsActivity : Activity() {
         val delays = delayEdits.map { it.text.toString().toLongOrNull() }
         val taps = tapsEdits.map { it.text.toString().toIntOrNull() }
         if (repeat == null || repeat < 0 || loopDelay == null || loopDelay < 0 ||
-            defaultDelay == null || defaultDelay < 0 ||
-            delays.any { it == null || it < 0 } || taps.any { it == null || it < 1 }
+            defaultDelay == null || defaultDelay < 1 ||
+            delays.any { it == null || it < 1 } || taps.any { it == null || it < 1 }
         ) {
-            Toast.makeText(this, "숫자를 올바르게 입력하세요 (대기 0 이상, 횟수 1 이상)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "숫자를 올바르게 입력하세요 (포인트 대기 1 이상, 횟수 1 이상)", Toast.LENGTH_SHORT).show()
             return false
         }
         // 서비스에서 마커를 옮겼을 수 있으므로 최신 좌표를 다시 읽어 대기값만 덮어쓴다
