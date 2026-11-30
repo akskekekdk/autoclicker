@@ -301,6 +301,7 @@ class ClickService : AccessibilityService() {
     fun reload() {
         stop()
         config = Store.load(this)
+        if (!config.swipeDebug) removeDiag() // 동작 진단을 끄면 진단 상자를 없앤다
         if (panel != null) rebuildMarkers()
     }
 
