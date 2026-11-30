@@ -108,6 +108,8 @@ data class Config(
     var maxRunSeconds: Int = 0,
     /** 빠른 기본값(최고 속도·대기 0·누르는 시간 1)을 기존 설정에 한 번 적용했는지 */
     var fastDefaultsApplied: Boolean = false,
+    /** 동작 진단을 기본 꺼짐으로 한 번 초기화했는지 (기존 사용자의 켜짐 상태를 끄기 위함) */
+    var diagReset: Boolean = false,
 )
 
 object Store {
@@ -131,6 +133,12 @@ object Store {
             cfg.defaultDelayMs = 1
             cfg.tapDurationMs = 1
             cfg.fastDefaultsApplied = true
+            save(ctx, cfg)
+        }
+        // 동작 진단은 기본 꺼짐: 기존에 켜져 있던 사용자도 한 번 끈다
+        if (!cfg.diagReset) {
+            cfg.swipeDebug = false
+            cfg.diagReset = true
             save(ctx, cfg)
         }
         return cfg
@@ -297,6 +305,7 @@ object Store {
             o.optBoolean("swipeDebug", false),
             o.optInt("maxRunSeconds", 0).coerceAtLeast(0),
             o.optBoolean("fastDefaultsApplied", false),
+            o.optBoolean("diagReset", false),
         )
     }
 
@@ -335,5 +344,6 @@ object Store {
             .put("swipeDebug", cfg.swipeDebug)
             .put("maxRunSeconds", cfg.maxRunSeconds)
             .put("fastDefaultsApplied", cfg.fastDefaultsApplied)
+            .put("diagReset", cfg.diagReset)
     }
 }

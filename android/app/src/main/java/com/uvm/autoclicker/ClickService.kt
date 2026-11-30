@@ -301,7 +301,7 @@ class ClickService : AccessibilityService() {
     fun reload() {
         stop()
         config = Store.load(this)
-        if (!config.swipeDebug) removeDiag() // 동작 진단을 끄면 진단 상자를 없앤다
+        removeDiag() // 설정 저장/새로고침 때 진단 상자를 없앤다 (다음 실행에서 진단 켜져 있으면 다시 뜸)
         if (panel != null) rebuildMarkers()
     }
 
@@ -2052,8 +2052,7 @@ class ClickService : AccessibilityService() {
     fun stop() {
         if (!running) return
         running = false
-        diag("■ 정지됨")
-        if (!config.swipeDebug) removeDiag()
+        removeDiag() // 정지하면 진단 상자도 없앤다
         hideRunNotification()
         handler.removeCallbacksAndMessages(null)
         removeTouchCatchers()
