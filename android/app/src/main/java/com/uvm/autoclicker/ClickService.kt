@@ -1384,10 +1384,18 @@ class ClickService : AccessibilityService() {
         if (running) return
         val theme = dialogTheme
         val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
+        val content = LinearLayout(theme).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(android.widget.Button(theme).apply {
+                text = "📦 모두 내보내기 (전 매크로를 코드 하나로)"
+                setOnClickListener { exportAllMacros() }
+            })
+            addView(ScrollView(theme).apply { addView(rowsBox) })
+        }
         val dialog = overlayDialog(
             AlertDialog.Builder(theme)
-                .setTitle("매크로 (★즐겨찾기 · 이름=불러오기 · 길게=삭제 · 📤=공유)")
-                .setView(ScrollView(theme).apply { addView(rowsBox) })
+                .setTitle("매크로 (★즐겨찾기 · 이름=불러오기 · 길게=삭제 · 📤=1개 공유)")
+                .setView(content)
                 .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
                 .setNeutralButton("가져오기") { _, _ -> showImportMacroDialog() }
                 .setNegativeButton("닫기", null)
@@ -1448,6 +1456,21 @@ class ClickService : AccessibilityService() {
         dialog.show()
     }
 
+    /** 저장된 모든 매크로를 코드 하나로 묶어 공유한다. */
+    private fun exportAllMacros() {
+        val names = Store.macroNames(this)
+        if (names.isEmpty()) {
+            Toast.makeText(this, "저장된 매크로가 없습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val code = Store.exportAllMacrosCode(this)
+        if (code == null) {
+            Toast.makeText(this, "내보내지 못했습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
+        shareCodeDialog("모든 매크로 공유 (${names.size}개)", code)
+    }
+
     /** 매크로를 공유 코드로 만들어 복사/공유한다. */
     private fun exportMacro(name: String) {
         val code = Store.exportMacroCode(this, name)
@@ -1455,6 +1478,11 @@ class ClickService : AccessibilityService() {
             Toast.makeText(this, "'$name'을(를) 내보내지 못했습니다", Toast.LENGTH_SHORT).show()
             return
         }
+        shareCodeDialog("매크로 공유: $name", code)
+    }
+
+    /** 공유 코드를 보여주고 복사/다른앱 공유를 제공하는 공통 다이얼로그. */
+    private fun shareCodeDialog(title: String, code: String) {
         val theme = dialogTheme
         val field = EditText(theme).apply {
             setText(code)
@@ -1467,13 +1495,13 @@ class ClickService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), 0)
             addView(TextView(theme).apply {
-                text = "이 코드를 복사해 친구에게 보내세요. 받는 쪽은 매크로 창의 '가져오기'에 붙여넣으면 됩니다.\n"
+                text = "이 코드를 복사해 보내세요. 받는 쪽은 매크로 창의 '가져오기'에 붙여넣으면 됩니다.\n"
             })
             addView(field)
         }
         overlayDialog(
             AlertDialog.Builder(theme)
-                .setTitle("매크로 공유: $name")
+                .setTitle(title)
                 .setView(ScrollView(theme).apply { addView(box) })
                 .setPositiveButton("복사") { _, _ ->
                     val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
@@ -1512,7 +1540,14 @@ class ClickService : AccessibilityService() {
                 .setTitle("매크로 가져오기")
                 .setView(ScrollView(theme).apply { addView(box) })
                 .setPositiveButton("불러오기") { _, _ ->
-                    val parsed = Store.parseMacroCode(field.text.toString())
+                    val text = field.text.toString()
+                    // 먼저 '모두' 번들인지 확인 → 여러 개 한 번에 병합
+                    val bundled = Store.importMacrosBundle(this, text)
+                    if (bundled >= 0) {
+                        Toast.makeText(this, "매크로 ${bundled}개를 가져왔습니다", Toast.LENGTH_SHORT).show()
+                        return@setPositiveButton
+                    }
+                    val parsed = Store.parseMacroCode(text)
                     if (parsed == null) {
                         Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
                     } else {

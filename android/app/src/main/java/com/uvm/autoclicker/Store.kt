@@ -210,6 +210,52 @@ object Store {
     /** 공유 코드에 담긴 이름과 설정. */
     data class ImportedMacro(val name: String, val config: Config)
 
+    // 여러 매크로를 한 코드로 묶어 보내는 번들
+    private const val SHARE_ALL_PREFIX = "ACMACROS1:"
+
+    /** 저장된 모든 매크로(+즐겨찾기)를 코드 하나로 묶는다. 없으면 null. */
+    fun exportAllMacrosCode(ctx: Context): String? {
+        val all = macros(ctx)
+        if (all.length() == 0) return null
+        val wrapper = JSONObject()
+            .put("app", "uvm.autoclicker")
+            .put("macros", all)
+            .put("favorites", JSONArray(favoriteNames(ctx).toList()))
+        val bytes = wrapper.toString().toByteArray(Charsets.UTF_8)
+        return SHARE_ALL_PREFIX + Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    /** 번들 코드(여러 매크로)를 가져와 기존 매크로에 병합한다. 가져온 개수, 번들이 아니면 -1. */
+    fun importMacrosBundle(ctx: Context, code: String): Int {
+        return try {
+            val raw = code.trim()
+            val start = raw.indexOf(SHARE_ALL_PREFIX)
+            if (start < 0) return -1
+            val b64 = raw.substring(start + SHARE_ALL_PREFIX.length).filter { !it.isWhitespace() }
+            val json = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+            val o = JSONObject(json)
+            val incoming = o.optJSONObject("macros") ?: return -1
+            val all = macros(ctx)
+            var count = 0
+            val keys = incoming.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val m = incoming.optJSONObject(name) ?: continue
+                all.put(name, m)
+                count++
+            }
+            prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
+            // 즐겨찾기 병합
+            val fav = favoriteNames(ctx).toMutableSet()
+            val fa = o.optJSONArray("favorites") ?: JSONArray()
+            for (i in 0 until fa.length()) fav.add(fa.optString(i))
+            prefs(ctx).edit().putString(FAVORITES_KEY, JSONArray(fav.toList()).toString()).apply()
+            count
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
     /** 공유 코드를 해석한다. 형식이 아니거나 깨졌으면 null. */
     fun parseMacroCode(code: String): ImportedMacro? {
         return try {
