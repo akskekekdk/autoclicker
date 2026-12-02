@@ -120,6 +120,13 @@ class SettingsActivity : Activity() {
             addView(hint("이 '기기 ID'를 관리자에게 보내 승인받으면 사용할 수 있습니다. 승인 전에는 ▶ 시작이 막힙니다."))
         }
 
+        // 매크로 공유 (설정 창에서 바로)
+        card("매크로 공유").apply {
+            addView(button("📦 매크로 모두 내보내기") { exportAllMacros() })
+            addView(button("📥 매크로 가져오기") { showImportMacros() })
+            addView(hint("저장된 매크로 전체를 코드 하나로 묶어 보내고, 다른 기기에서 '가져오기'에 붙여넣으면 한 번에 들어옵니다."))
+        }
+
         // 접근성 권한
         card("접근성 권한").apply {
             statusText = text("").apply { setTypeface(typeface, Typeface.BOLD) }
@@ -574,6 +581,67 @@ class SettingsActivity : Activity() {
     private fun button(s: String, onClick: () -> Unit) = Button(this).apply {
         text = s
         setOnClickListener { onClick() }
+    }
+
+    // ---------- 매크로 공유(설정 창) ----------
+    private fun exportAllMacros() {
+        val names = Store.macroNames(this)
+        if (names.isEmpty()) {
+            Toast.makeText(this, "저장된 매크로가 없습니다", Toast.LENGTH_SHORT).show(); return
+        }
+        val code = Store.exportAllMacrosCode(this)
+        if (code == null) {
+            Toast.makeText(this, "내보내지 못했습니다", Toast.LENGTH_SHORT).show(); return
+        }
+        val field = EditText(this).apply {
+            setText(code); setSelectAllOnFocus(true); isSingleLine = false; textSize = 11f
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("모든 매크로 공유 (${names.size}개)")
+            .setView(field)
+            .setPositiveButton("복사") { _, _ ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("매크로", code))
+                Toast.makeText(this, "복사했습니다", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("공유") { _, _ ->
+                try {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, code)
+                    startActivity(Intent.createChooser(send, "매크로 공유"))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "공유 앱을 열 수 없어요. '복사'를 쓰세요", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("닫기", null)
+            .show()
+    }
+
+    private fun showImportMacros() {
+        val field = EditText(this).apply { hint = "매크로 코드 붙여넣기"; isSingleLine = false }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("매크로 가져오기")
+            .setView(field)
+            .setPositiveButton("불러오기") { _, _ ->
+                val txt = field.text.toString()
+                val n = Store.importMacrosBundle(this, txt)
+                if (n >= 0) {
+                    Toast.makeText(this, "매크로 ${n}개를 가져왔습니다", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val parsed = Store.parseMacroCode(txt)
+                if (parsed == null) {
+                    Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
+                } else {
+                    val base = parsed.name.ifBlank { "가져온 매크로" }
+                    val existing = Store.macroNames(this)
+                    var cand = base; var k = 2
+                    while (cand in existing) { cand = "$base ($k)"; k++ }
+                    Store.saveMacro(this, cand, parsed.config)
+                    Toast.makeText(this, "'$cand' 가져왔습니다", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     private fun numberEdit() = EditText(this).apply {
