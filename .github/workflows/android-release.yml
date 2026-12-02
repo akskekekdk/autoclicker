@@ -2,10 +2,12 @@ name: Android Release
 
 # android/ 코드가 바뀌면 서명된 APK를 빌드해 GitHub Release(v<번호>)로 올린다.
 # 앱은 최신 Release를 확인해 앱 안에서 업데이트한다.
+# 시험 브랜치(turbo-engine)는 시험판(pre-release)으로 올린다. 앱의 업데이트 확인(releases/latest)은
+# 시험판을 건너뛰므로 다른 사용자에게는 업데이트로 뜨지 않는다. 시험판 APK는 Releases 페이지에서 직접 받는다.
 # 필요한 저장소 Secrets: KEYSTORE_BASE64 (서명 키 파일을 base64로 인코딩한 값), KEYSTORE_PASSWORD
 on:
   push:
-    branches: [main, claude/periodic-screen-click-app-rfuhse]
+    branches: [main, claude/periodic-screen-click-app-rfuhse, turbo-engine]
     paths: ['android/**', '.github/workflows/android-release.yml']
   workflow_dispatch:
 
@@ -49,7 +51,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VC" "$RUNNER_TEMP/AutoClicker-v$VC.apk" \
-            --target "$GITHUB_SHA" \
-            --title "v$VC" \
-            --notes "$(git log -1 --pretty=%s)"
+          # 정식 브랜치가 아니면 시험판으로 올린다 (수동 실행 포함)
+          case "$GITHUB_REF_NAME" in
+            main|claude/periodic-screen-click-app-rfuhse)
+              gh release create "v$VC" "$RUNNER_TEMP/AutoClicker-v$VC.apk" \
+                --target "$GITHUB_SHA" \
+                --title "v$VC" \
+                --notes "$(git log -1 --pretty=%s)"
+              ;;
+            *)
+              gh release create "v$VC" "$RUNNER_TEMP/AutoClicker-v$VC.apk" \
+                --target "$GITHUB_SHA" \
+                --title "v$VC (시험판)" \
+                --notes "$(git log -1 --pretty=%s)" \
+                --prerelease
+              ;;
+          esac

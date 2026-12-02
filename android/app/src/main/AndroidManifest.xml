@@ -31,6 +31,13 @@
             android:taskAffinity="com.uvm.autoclicker.settings"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".BenchActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:label="속도 측정"
+            android:taskAffinity="com.uvm.autoclicker.settings" />
+
         <provider
             android:name=".ApkProvider"
             android:authorities="${applicationId}.apk"

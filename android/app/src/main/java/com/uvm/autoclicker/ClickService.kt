@@ -92,6 +92,8 @@ class ClickService : AccessibilityService() {
         private const val TIME_CHECK_MS = 30_000L
         /** 화면 켜짐 잠금 최대 유지 시간 (안전장치, 정지하면 바로 해제) */
         private const val WAKE_LOCK_MAX_MS = 24 * 60 * 60 * 1000L
+        /** 터보: 같은 자리를 여러 손가락으로 누를 때 좌표가 완전히 겹치지 않게 주는 어긋남(px) */
+        private const val TURBO_SPREAD_PX = 2f
     }
 
     private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
@@ -188,6 +190,11 @@ class ClickService : AccessibilityService() {
     private var lastBreatheAt = 0L
     /** 실행 시작 시각 (볼륨 변경 감지의 초기 오작동 방지용) */
     private var runStartedAt = 0L
+    /** 터보 엔진으로 실행 중이면 그 엔진, 아니면 null (TurboEngine.kt 참고) */
+    private var turbo: TurboEngine? = null
+    /** '속도 측정' 화면(BenchActivity)이 돌리는 측정용 엔진과, 끝났을 때 부를 함수 */
+    private var benchEngine: TurboEngine? = null
+    private var benchDone: ((TurboStats) -> Unit)? = null
 
     private val markerPx by lazy { dp(MARKER_DP) }
 
@@ -266,6 +273,13 @@ class ClickService : AccessibilityService() {
             stop()
             Toast.makeText(this, "볼륨 키로 정지했습니다", Toast.LENGTH_SHORT).show()
         }
+        // 속도 측정 중에도 볼륨 키로 멈출 수 있게 한다
+        if (benchEngine != null && event?.action == android.view.KeyEvent.ACTION_DOWN &&
+            (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+                event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            benchStop()
+        }
         return false
     }
 
@@ -273,6 +287,8 @@ class ClickService : AccessibilityService() {
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(volumeReceiver) } catch (_: Exception) {}
         hideRunNotification()
+        // 측정 중이었다면 측정 화면에 끝났다고 알려 준다 (버튼이 잠긴 채 남지 않게)
+        if (::wm.isInitialized) benchStop()
         if (::wm.isInitialized) hidePanel()
         instance = null
         super.onDestroy()
@@ -1097,7 +1113,7 @@ class ClickService : AccessibilityService() {
             } else {
                 ""
             }
-            "${cycle + 1}/$total$left"
+            if (turbo != null) "터보$left" else "${cycle + 1}/$total$left"
         } else {
             val name = config.currentMacro.let { if (it.length > 6) it.take(5) + "…" else it }
             if (name.isEmpty()) "${config.points.size}개" else "${config.points.size}개\n$name"
@@ -1695,6 +1711,8 @@ class ClickService : AccessibilityService() {
     }
 
     private fun start() {
+        // 속도 측정이 돌고 있으면 먼저 멈춘다 (두 엔진이 동시에 제스처를 보내면 서로 취소시킨다)
+        benchStop()
         // 승인되지 않은 기기는 실행을 막는다 (공유 대상만 사용)
         if (!License.isApproved(this)) {
             showLicenseBlock()
@@ -1815,6 +1833,7 @@ class ClickService : AccessibilityService() {
 
     /** 한 번의 실행(일반 또는 예약 세션 하나)이 끝났을 때. 세션이 남았으면 다음으로, 아니면 정지. */
     private fun onRunDone(message: String) {
+        stopTurbo() // 시간 제한 등으로 끝났을 때 터보 엔진이 계속 돌지 않게 한다
         if (scheduleSessions.isNotEmpty()) {
             // 이 세션 매크로가 자기 반복을 다 마쳤다.
             // 뒤에 세션이 더 있으면 그 시각까지 유휴 대기(틱이 선점 실행), 마지막이면 종료한다.
@@ -1908,6 +1927,7 @@ class ClickService : AccessibilityService() {
     /** 실제 실행 시작: 실행 시간 제한과 예약 포인트 시각은 이때부터 센다. */
     private fun beginRun() {
         runEpoch++ // 이전 실행 루프(선점당한 매크로)의 남은 콜백을 무효화한다
+        stopTurbo() // 선점당한 매크로가 터보로 돌고 있었으면 멈춘다
         val epoch = runEpoch
         diag("▶실행시작 e$runEpoch (${config.points.size}p rep=$activeRepeat)")
         handler.removeCallbacks(keepAliveRunnable)
@@ -1937,7 +1957,112 @@ class ClickService : AccessibilityService() {
         updateInfo()
         if (runEndAt > 0) scheduleTimeCheck()
         // 감지층·마커 창이 자리잡기 전 첫 터치가 묻히지 않도록 아주 잠깐 뒤에 시작
-        handler.postDelayed({ if (running && epoch == runEpoch) dispatchBatch() }, FIRST_TAP_DELAY_MS)
+        // 터보 엔진을 쓸 수 있는 매크로면 터보로, 아니면 기존 방식으로 실행한다
+        handler.postDelayed({
+            if (running && epoch == runEpoch && !startTurbo(epoch)) dispatchBatch()
+        }, FIRST_TAP_DELAY_MS)
+    }
+
+    /**
+     * 터보 엔진으로 돌릴 수 있는 매크로인가.
+     * 탭만 있고, 확률·그룹·예약·종결·시간 반복이 하나도 없어야 한다 (그런 기능은 기존 방식이 처리한다).
+     * 터보에서는 포인트의 대기 시간과 반복 사이 대기를 무시하고, 여러 자리가 동시에 눌릴 수 있다.
+     */
+    private fun turboEligible(): Boolean {
+        if (!config.turbo || config.points.isEmpty()) return false
+        // '화면을 길게 누르면 정지'는 터보에서 동작하지 않는다: 새 제스처를 보낼 때마다 시스템이
+        // 손가락 터치를 취소시켜서 길게 누르기 시간을 채울 수 없다. 이 정지 방법일 때는 기존 방식으로 실행한다.
+        if (config.stopMode == StopMode.LONG_PRESS) return false
+        return config.points.all {
+            it.action == Action.TAP && it.chance >= 100 && !it.scheduled && !it.ending &&
+                it.groupSize <= 1 && it.groupRepeat <= 1 && it.repeatSec <= 0
+        }
+    }
+
+    /** 조건이 맞으면 터보 엔진으로 실행을 시작하고 true, 아니면 false (기존 방식으로 실행해야 함). */
+    private fun startTurbo(epoch: Int): Boolean {
+        if (!turboEligible()) return false
+        val pts = config.points
+        val xs = FloatArray(pts.size) { pts[it].x.toFloat() }
+        val ys = FloatArray(pts.size) { pts[it].y.toFloat() }
+        val counts = IntArray(pts.size) { pts[it].taps.coerceAtLeast(1) }
+        var perCycle = 0L
+        for (c in counts) perCycle += c
+        // 반복 횟수 제한: 한 바퀴의 터치 수 × 반복 횟수만큼 보내면 끝낸다 (0 = 무한)
+        val maxTaps = if (activeRepeat > 0) perCycle * activeRepeat else 0L
+        val profile = TurboProfile(config.turboPointers, config.turboTapMs, config.turboGapMs)
+        val engine = TurboEngine(
+            this, xs, ys, counts, profile, TURBO_SPREAD_PX, config.turboYieldMs, maxTaps, 0L,
+        ) { e, natural ->
+            // 엔진 스레드에서 불린다 → 메인 스레드로 넘겨 처리한다
+            handler.post {
+                if (turbo === e) {
+                    turbo = null
+                    if (running && epoch == runEpoch) {
+                        // 시스템이 제스처를 계속 거부해 포기한 경우에는 기존 방식으로 이어서 실행한다
+                        if (natural) onRunDone("반복 완료") else dispatchBatch()
+                    }
+                }
+            }
+        }
+        turbo = engine
+        diag("터보 시작: 손가락 ${profile.pointers} 누름 ${profile.tapMs}ms 간격 ${profile.gapMs}ms")
+        engine.start()
+        updateInfo()
+        return true
+    }
+
+    private fun stopTurbo() {
+        turbo?.stop()
+        turbo = null
+    }
+
+    // ------------------------------------------------------- 속도 측정(BenchActivity)용
+    /**
+     * 화면의 (x, y)에 profile대로 durationMs 동안 터치를 주입한다. 끝나면 메인 스레드에서 onDone을 부른다.
+     * 매크로 실행 중이거나 이미 측정 중이면 시작하지 않고 false.
+     */
+    fun benchStart(x: Float, y: Float, profile: TurboProfile, durationMs: Long, onDone: (TurboStats) -> Unit): Boolean {
+        if (running || benchEngine != null) return false
+        // 주입한 터치가 마커에 가로채여 설정 창이 열리지 않게 한다
+        setMarkersTouchable(false)
+        benchDone = onDone
+        val engine = TurboEngine(
+            this, floatArrayOf(x), floatArrayOf(y), intArrayOf(1), profile, TURBO_SPREAD_PX,
+            0L, 0L, SystemClock.uptimeMillis() + durationMs,
+        ) { e, _ ->
+            handler.post { if (benchEngine === e) benchFinish() }
+        }
+        benchEngine = engine
+        engine.start()
+        return true
+    }
+
+    /** 측정을 중간에 멈춘다. 측정 중이었다면 그때까지의 숫자로 onDone이 불린다. */
+    fun benchStop() {
+        val e = benchEngine ?: return
+        e.stop()
+        benchFinish()
+    }
+
+    private fun benchFinish() {
+        val e = benchEngine ?: return
+        benchEngine = null
+        val done = benchDone
+        benchDone = null
+        // 이미 보낸 터치가 끝난 뒤에 마커를 다시 만질 수 있게 한다
+        handler.postDelayed({ if (!running && benchEngine == null) setMarkersTouchable(true) }, STOP_GRACE_MS)
+        done?.invoke(e.stats)
+    }
+
+    /** 측정 지점이 패널에 가려지는가. 가려지면 주입한 터치가 패널 버튼을 누르게 되므로 측정하면 안 된다. */
+    fun benchBlocked(x: Int, y: Int): Boolean {
+        val v = panel ?: return false
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        val m = dp(16)
+        return x >= loc[0] - m && x <= loc[0] + v.width + m &&
+            y >= loc[1] - m && y <= loc[1] + v.height + m
     }
 
     /** 실행 시간 제한: 남은 시간 표시를 갱신하고, 시간이 다 되면 정지한다. */
@@ -2052,6 +2177,7 @@ class ClickService : AccessibilityService() {
     fun stop() {
         if (!running) return
         running = false
+        stopTurbo()
         removeDiag() // 정지하면 진단 상자도 없앤다
         hideRunNotification()
         handler.removeCallbacksAndMessages(null)
@@ -2081,7 +2207,8 @@ class ClickService : AccessibilityService() {
         if (::playBtn.isInitialized) playBtn.text = buttonText("▶", "시작")
         markers.forEachIndexed { k, m -> m.view.background = markerBackground(false, isScheduled(k), config.points.getOrNull(k)?.ending == true) }
         // 이미 보낸 터치가 끝날 때까지 기다렸다가 마커를 다시 만질 수 있게 한다
-        handler.postDelayed({ if (!running) setMarkersTouchable(true) }, STOP_GRACE_MS)
+        // (속도 측정이 돌고 있으면 측정이 끝날 때 benchFinish가 되돌린다)
+        handler.postDelayed({ if (!running && benchEngine == null) setMarkersTouchable(true) }, STOP_GRACE_MS)
         applyMarkerVisibility()
         updateInfo()
     }
@@ -2362,7 +2489,9 @@ class ClickService : AccessibilityService() {
                 if (point.action != Action.TAP) batchHasSwipe = true
             }
             steps++
-            var gap = jitter(point.delayMs, point.randomPercent)
+            // 랜덤 딜레이가 100%에 가까우면 jitter가 0을 돌려줄 수 있다. 간격이 0이면 앞 터치가 끝나는 시각에
+            // 다음 터치가 시작돼 시스템이 깨진 터치 이벤트를 만들므로 최소 1ms를 둔다 (TurboEngine 참고).
+            var gap = jitter(point.delayMs, point.randomPercent).coerceAtLeast(1L)
             if (timed) {
                 // 예약 포인트도 반복 횟수만큼, 매번 대기 시간을 두고 실행한다
                 timedRepeat++

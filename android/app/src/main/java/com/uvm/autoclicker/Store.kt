@@ -110,7 +110,25 @@ data class Config(
     var fastDefaultsApplied: Boolean = false,
     /** 동작 진단을 기본 꺼짐으로 한 번 초기화했는지 (기존 사용자의 켜짐 상태를 끄기 위함) */
     var diagReset: Boolean = false,
+    /**
+     * 터보 엔진(앱 전체 설정): 탭만 있는 매크로를 대기 시간 없이, 여러 손가락으로 겹쳐서 보낸다.
+     * 아래 값들은 '속도 측정' 화면의 자동 탐색이 이 기기에서 가장 빠른 조합으로 채운다.
+     */
+    var turbo: Boolean = false,
+    /** 터보: 동시에 누르는 손가락 수 (1~10) */
+    var turboPointers: Int = DEFAULT_TURBO_POINTERS,
+    /** 터보: 한 번 누르고 있는 시간(ms) */
+    var turboTapMs: Long = DEFAULT_TURBO_TAP_MS,
+    /** 터보: 한 차례 누름과 다음 차례 누름 사이 간격(ms). 1 이상이어야 한다 */
+    var turboGapMs: Long = DEFAULT_TURBO_GAP_MS,
+    /** 터보: 손가락이 화면에 닿아 제스처가 취소됐을 때 정지 버튼이 눌리도록 잠깐 쉬는 시간(ms). 0 = 쉬지 않음 */
+    var turboYieldMs: Long = DEFAULT_TURBO_YIELD_MS,
 )
+
+const val DEFAULT_TURBO_POINTERS = 10
+const val DEFAULT_TURBO_TAP_MS = 1L
+const val DEFAULT_TURBO_GAP_MS = 1L
+const val DEFAULT_TURBO_YIELD_MS = 250L
 
 object Store {
     private const val PREFS = "autoclicker"
@@ -306,6 +324,12 @@ object Store {
             o.optInt("maxRunSeconds", 0).coerceAtLeast(0),
             o.optBoolean("fastDefaultsApplied", false),
             o.optBoolean("diagReset", false),
+            turbo = o.optBoolean("turbo", false),
+            turboPointers = o.optInt("turboPointers", DEFAULT_TURBO_POINTERS).coerceIn(1, 10),
+            turboTapMs = o.optLong("turboTapMs", DEFAULT_TURBO_TAP_MS).coerceIn(1, 50),
+            // 간격 0은 시스템이 깨진 터치 이벤트를 만들게 하므로 최소 1 (TurboEngine 참고)
+            turboGapMs = o.optLong("turboGapMs", DEFAULT_TURBO_GAP_MS).coerceIn(1, 50),
+            turboYieldMs = o.optLong("turboYieldMs", DEFAULT_TURBO_YIELD_MS).coerceIn(0, 2000),
         )
     }
 
@@ -345,5 +369,10 @@ object Store {
             .put("maxRunSeconds", cfg.maxRunSeconds)
             .put("fastDefaultsApplied", cfg.fastDefaultsApplied)
             .put("diagReset", cfg.diagReset)
+            .put("turbo", cfg.turbo)
+            .put("turboPointers", cfg.turboPointers)
+            .put("turboTapMs", cfg.turboTapMs)
+            .put("turboGapMs", cfg.turboGapMs)
+            .put("turboYieldMs", cfg.turboYieldMs)
     }
 }

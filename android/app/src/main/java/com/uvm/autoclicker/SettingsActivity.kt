@@ -52,6 +52,7 @@ class SettingsActivity : Activity() {
     private lateinit var stopModeGroup: RadioGroup
     private lateinit var highlightCheck: CheckBox
     private lateinit var maxSpeedCheck: CheckBox
+    private lateinit var turboCheck: CheckBox
     private lateinit var swipeDebugCheck: CheckBox
     private lateinit var tapDurationEdit: EditText
     private val delayEdits = mutableListOf<EditText>()
@@ -160,6 +161,12 @@ class SettingsActivity : Activity() {
             addView(row("첫 포인트 기본 대기 (ms)", defaultDelayEdit))
             maxSpeedCheck = CheckBox(this@SettingsActivity).apply { text = "최고 속도 모드 (누르는 시간 자동 단축·깜빡임 없음·정지 버튼 느려짐 → 볼륨 키로 정지)" }
             addView(maxSpeedCheck)
+            turboCheck = CheckBox(this@SettingsActivity).apply { text = "터보 엔진 (여러 손가락으로 겹쳐 눌러 연타 속도를 크게 올림)" }
+            addView(turboCheck)
+            addView(button("속도 측정 · 자동 탐색 열기") {
+                startActivity(Intent(this@SettingsActivity, BenchActivity::class.java))
+            })
+            addView(hint("터보 엔진은 탭만 있는 매크로(확률·그룹·예약·종결·시간 반복·밀기가 없는 매크로)에 적용됩니다. 포인트의 대기 시간은 무시하고 쉬지 않고 누르며, 여러 자리가 동시에 눌릴 수 있습니다. 순서나 간격이 중요한 매크로를 쓸 때는 끄세요. 정지 방법이 ‘화면을 길게 누르면’일 때는 터보가 적용되지 않습니다. ‘속도 측정’의 자동 탐색을 한 번 돌리면 이 기기에서 가장 빠른 조합을 찾아 저장하고 터보 엔진을 켭니다. 화면을 만지면 잠깐 멈춰 정지 버튼이 눌리게 합니다."))
             addView(hint("터치 누르는 시간이 작을수록 연타가 빨라집니다. 가끔 안 먹히면 50~100으로 늘리세요. 최고 속도 모드에서는 볼륨 키로 정지하세요. ‘랜덤 딜레이 ±%’는 이제 각 포인트를 눌러서 포인트마다 따로 설정합니다 (매크로마다 저장됨)."))
         }
 
@@ -314,6 +321,7 @@ class SettingsActivity : Activity() {
         }
         highlightCheck.isChecked = config.highlightRun
         maxSpeedCheck.isChecked = config.maxSpeed
+        turboCheck.isChecked = config.turbo
         swipeDebugCheck.isChecked = config.swipeDebug
         tapDurationEdit.setText(config.tapDurationMs.toString())
         renderPoints()
@@ -502,6 +510,7 @@ class SettingsActivity : Activity() {
             ?: StopMode.ANY_TOUCH
         latest.highlightRun = highlightCheck.isChecked
         latest.maxSpeed = maxSpeedCheck.isChecked
+        latest.turbo = turboCheck.isChecked
         latest.swipeDebug = swipeDebugCheck.isChecked
         latest.tapDurationMs = tapDuration
         Store.save(this, latest)
