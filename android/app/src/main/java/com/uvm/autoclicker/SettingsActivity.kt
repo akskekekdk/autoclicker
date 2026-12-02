@@ -121,10 +121,12 @@ class SettingsActivity : Activity() {
         }
 
         // 매크로 공유 (설정 창에서 바로)
-        card("매크로 공유").apply {
+        card("매크로 공유 · 포인트 복구").apply {
             addView(button("📦 매크로 모두 내보내기") { exportAllMacros() })
             addView(button("📥 매크로 가져오기") { showImportMacros() })
-            addView(hint("저장된 매크로 전체를 코드 하나로 묶어 보내고, 다른 기기에서 '가져오기'에 붙여넣으면 한 번에 들어옵니다."))
+            addView(hint("저장된 매크로 전체를 코드 하나로 묶어 보내고, 다른 기기에서 '가져오기'에 붙여넣으면 한 번에 들어옵니다. 해상도가 다른 기기에서 불러오면 좌표가 자동으로 비율 변환됩니다."))
+            addView(button("🎯 화면 밖 포인트 끌어오기") { rescuePoints() })
+            addView(hint("예전에 다른 해상도에서 만들어 화면 밖으로 나간(안 보이는) 포인트를 화면 안으로 끌어옵니다."))
         }
 
         // 접근성 권한
@@ -614,6 +616,20 @@ class SettingsActivity : Activity() {
             }
             .setNegativeButton("닫기", null)
             .show()
+    }
+
+    private fun rescuePoints() {
+        val svc = ClickService.instance
+        if (svc == null) {
+            Toast.makeText(this, "접근성 서비스가 꺼져 있습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val moved = svc.rescueOffscreenPoints()
+        when {
+            moved < 0 -> Toast.makeText(this, "실행 중에는 할 수 없습니다 (먼저 정지)", Toast.LENGTH_SHORT).show()
+            moved == 0 -> Toast.makeText(this, "화면 밖 포인트가 없습니다", Toast.LENGTH_SHORT).show()
+            else -> Toast.makeText(this, "${moved}개 포인트를 화면 안으로 옮겼습니다", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showImportMacros() {

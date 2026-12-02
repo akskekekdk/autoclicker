@@ -110,6 +110,9 @@ data class Config(
     var fastDefaultsApplied: Boolean = false,
     /** 동작 진단을 기본 꺼짐으로 한 번 초기화했는지 (기존 사용자의 켜짐 상태를 끄기 위함) */
     var diagReset: Boolean = false,
+    /** 이 설정(포인트 좌표)이 만들어진 화면 해상도. 다른 해상도에서 불러오면 비율대로 변환한다. 0=모름 */
+    var screenW: Int = 0,
+    var screenH: Int = 0,
 )
 
 object Store {
@@ -145,7 +148,43 @@ object Store {
     }
 
     fun save(ctx: Context, cfg: Config) {
+        // 현재 화면 해상도를 기록해 둔다 (다른 해상도 기기로 옮길 때 변환 기준)
+        val (w, h) = curScreen(ctx)
+        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h }
         prefs(ctx).edit().putString(KEY, toJson(cfg).toString()).apply()
+    }
+
+    /** 현재 화면 픽셀 크기 (포인트 좌표가 사는 공간의 근사값). */
+    private fun curScreen(ctx: Context): Pair<Int, Int> {
+        val dm = ctx.resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    /** cfg의 포인트 좌표를 cfg.screenW/H(만든 해상도)에서 현재 화면으로 비율 변환한다. */
+    fun scaleToCurrent(ctx: Context, cfg: Config) {
+        val (cw, ch) = curScreen(ctx)
+        val sw = cfg.screenW
+        val sh = cfg.screenH
+        if (sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0 || (sw == cw && sh == ch)) return
+        cfg.points.forEach { p ->
+            p.x = (p.x.toLong() * cw / sw).toInt().coerceIn(0, cw - 1)
+            p.y = (p.y.toLong() * ch / sh).toInt().coerceIn(0, ch - 1)
+        }
+        cfg.screenW = cw
+        cfg.screenH = ch
+    }
+
+    /** 화면 밖으로 나간 포인트를 화면 안으로 끌어온다 (해상도 정보가 없을 때의 구제용). */
+    fun clampToScreen(ctx: Context, cfg: Config): Int {
+        val (cw, ch) = curScreen(ctx)
+        if (cw <= 0 || ch <= 0) return 0
+        var moved = 0
+        cfg.points.forEach { p ->
+            val nx = p.x.coerceIn(0, cw - 1)
+            val ny = p.y.coerceIn(0, ch - 1)
+            if (nx != p.x || ny != p.y) { p.x = nx; p.y = ny; moved++ }
+        }
+        return moved
     }
 
     // --------------------------------------------------------------- macros
@@ -162,6 +201,8 @@ object Store {
     fun macroNames(ctx: Context): List<String> = macros(ctx).keys().asSequence().toList().sorted()
 
     fun saveMacro(ctx: Context, name: String, cfg: Config) {
+        val (w, h) = curScreen(ctx)
+        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h } // 만든 해상도 기록
         val all = macros(ctx).put(name, toJson(cfg))
         prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
     }
@@ -281,6 +322,10 @@ object Store {
         } catch (e: Exception) {
             return false
         }
+        // 다른 해상도에서 만든 매크로면 포인트 좌표를 현재 화면에 맞게 변환
+        m.screenW = o.optInt("screenW", 0)
+        m.screenH = o.optInt("screenH", 0)
+        scaleToCurrent(ctx, m)
         cfg.points.clear()
         cfg.points.addAll(m.points)
         cfg.repeat = m.repeat
@@ -291,6 +336,8 @@ object Store {
         cfg.startDelaySec = m.startDelaySec
         cfg.endMacro = m.endMacro
         cfg.sessions = m.sessions.map { it.copy() }.toMutableList()
+        cfg.screenW = m.screenW
+        cfg.screenH = m.screenH
         // keepAliveSec(유지 탭 간격)은 앱 전체 설정이라 매크로를 불러와도 그대로 둔다
         cfg.currentMacro = name
         return true
@@ -352,6 +399,8 @@ object Store {
             o.optInt("maxRunSeconds", 0).coerceAtLeast(0),
             o.optBoolean("fastDefaultsApplied", false),
             o.optBoolean("diagReset", false),
+            o.optInt("screenW", 0),
+            o.optInt("screenH", 0),
         )
     }
 
@@ -391,5 +440,7 @@ object Store {
             .put("maxRunSeconds", cfg.maxRunSeconds)
             .put("fastDefaultsApplied", cfg.fastDefaultsApplied)
             .put("diagReset", cfg.diagReset)
+            .put("screenW", cfg.screenW)
+            .put("screenH", cfg.screenH)
     }
 }

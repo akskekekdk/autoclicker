@@ -305,6 +305,17 @@ class ClickService : AccessibilityService() {
         if (panel != null) rebuildMarkers()
     }
 
+    /** 화면 밖으로 나간 포인트를 화면 안으로 끌어온다. 옮긴 개수 반환. */
+    fun rescueOffscreenPoints(): Int {
+        if (running) return -1
+        val moved = Store.clampToScreen(this, config)
+        if (moved > 0) {
+            Store.save(this, config)
+            if (panel != null) rebuildMarkers()
+        }
+        return moved
+    }
+
     // ------------------------------------------------------------- overlays
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -1384,20 +1395,11 @@ class ClickService : AccessibilityService() {
         if (running) return
         val theme = dialogTheme
         val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
-        val content = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(android.widget.Button(theme).apply {
-                text = "📦 모두 내보내기 (전 매크로를 코드 하나로)"
-                setOnClickListener { exportAllMacros() }
-            })
-            addView(ScrollView(theme).apply { addView(rowsBox) })
-        }
         val dialog = overlayDialog(
             AlertDialog.Builder(theme)
                 .setTitle("매크로 (★즐겨찾기 · 이름=불러오기 · 길게=삭제 · 📤=1개 공유)")
-                .setView(content)
+                .setView(ScrollView(theme).apply { addView(rowsBox) })
                 .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
-                .setNeutralButton("가져오기") { _, _ -> showImportMacroDialog() }
                 .setNegativeButton("닫기", null)
         )
 
