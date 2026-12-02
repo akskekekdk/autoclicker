@@ -53,6 +53,7 @@ class SettingsActivity : Activity() {
     private lateinit var highlightCheck: CheckBox
     private lateinit var maxSpeedCheck: CheckBox
     private lateinit var swipeDebugCheck: CheckBox
+    private lateinit var splitTapsCheck: CheckBox
     private lateinit var tapDurationEdit: EditText
     private val delayEdits = mutableListOf<EditText>()
     private val tapsEdits = mutableListOf<EditText>()
@@ -170,6 +171,9 @@ class SettingsActivity : Activity() {
             maxSpeedCheck = CheckBox(this@SettingsActivity).apply { text = "최고 속도 모드 (누르는 시간 자동 단축·깜빡임 없음·정지 버튼 느려짐 → 볼륨 키로 정지)" }
             addView(maxSpeedCheck)
             addView(hint("터치 누르는 시간이 작을수록 연타가 빨라집니다. 가끔 안 먹히면 50~100으로 늘리세요. 최고 속도 모드에서는 볼륨 키로 정지하세요. ‘랜덤 딜레이 ±%’는 이제 각 포인트를 눌러서 포인트마다 따로 설정합니다 (매크로마다 저장됨)."))
+            splitTapsCheck = CheckBox(this@SettingsActivity).apply { text = "여러 위치 따로 보내기 (느려짐 · 안전)" }
+            addView(splitTapsCheck)
+            addView(hint("기본은 꺼짐 — 여러 포인트(서로 다른 위치)를 한 번에 묶어 보내 2개 이상이어도 1개처럼 빠릅니다. 일부 게임에서 첫 포인트만 눌리고 뒤 포인트가 안 눌리면 이 옵션을 켜세요(위치마다 따로 보내 안전하지만 느려집니다)."))
         }
 
         // 정지 · 표시
@@ -324,6 +328,7 @@ class SettingsActivity : Activity() {
         highlightCheck.isChecked = config.highlightRun
         maxSpeedCheck.isChecked = config.maxSpeed
         swipeDebugCheck.isChecked = config.swipeDebug
+        splitTapsCheck.isChecked = config.splitDistinctTaps
         tapDurationEdit.setText(config.tapDurationMs.toString())
         renderPoints()
         renderStatus()
@@ -512,6 +517,7 @@ class SettingsActivity : Activity() {
         latest.highlightRun = highlightCheck.isChecked
         latest.maxSpeed = maxSpeedCheck.isChecked
         latest.swipeDebug = swipeDebugCheck.isChecked
+        latest.splitDistinctTaps = splitTapsCheck.isChecked
         latest.tapDurationMs = tapDuration
         Store.save(this, latest)
         config = latest

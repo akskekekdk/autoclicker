@@ -113,6 +113,12 @@ data class Config(
     /** 이 설정(포인트 좌표)이 만들어진 화면 해상도. 다른 해상도에서 불러오면 비율대로 변환한다. 0=모름 */
     var screenW: Int = 0,
     var screenH: Int = 0,
+    /**
+     * 서로 다른 위치의 탭을 '위치마다 따로' 제스처로 보낼지.
+     * false(기본)=여러 위치를 한 제스처에 시차를 두고 묶어 보냄 → 2개 이상 포인트도 빠름.
+     * true=위치마다 제스처를 나눠 보냄(느리지만 안전) → 첫 탭의 화면 전환으로 뒤 탭이 취소되는 게임에서 사용.
+     */
+    var splitDistinctTaps: Boolean = false,
 )
 
 object Store {
@@ -401,6 +407,7 @@ object Store {
             o.optBoolean("diagReset", false),
             o.optInt("screenW", 0),
             o.optInt("screenH", 0),
+            o.optBoolean("splitDistinctTaps", false),
         )
     }
 
@@ -442,5 +449,6 @@ object Store {
             .put("diagReset", cfg.diagReset)
             .put("screenW", cfg.screenW)
             .put("screenH", cfg.screenH)
+            .put("splitDistinctTaps", cfg.splitDistinctTaps)
     }
 }
