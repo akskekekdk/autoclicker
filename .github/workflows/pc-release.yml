@@ -1,0 +1,44 @@
+name: PC Release
+
+# pc/ 코드가 바뀌면 윈도우에서 .exe를 빌드해 GitHub Release(pc-v<번호>)로 올린다.
+# PC 앱은 pc-v 릴리스 목록에서 최신 exe를 확인해 앱 안에서 업데이트한다.
+on:
+  push:
+    branches: [main, claude/periodic-screen-click-app-rfuhse]
+    paths: ['pc/**', '.github/workflows/pc-release.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set version
+        shell: bash
+        run: |
+          VER=${{ github.run_number }}
+          sed -i "s/^PC_VERSION = .*/PC_VERSION = $VER/" pc/autoclicker_pc.py
+          echo "VER=$VER" >> "$GITHUB_ENV"
+
+      - name: Build exe
+        run: |
+          pip install pynput pyinstaller
+          pyinstaller --onefile --noconsole --name SemiClicker pc/autoclicker_pc.py
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "pc-v$VER" "dist/SemiClicker.exe" \
+            --target "$GITHUB_SHA" \
+            --title "PC v$VER" \
+            --notes "반도체식 클리커 PC 버전 v$VER"

@@ -15,9 +15,12 @@
 """
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 from tkinter import ttk, messagebox, filedialog
 
 try:
@@ -26,7 +29,42 @@ try:
 except ImportError:
     raise SystemExit("pynput 가 필요합니다. 터미널에서:  pip install pynput")
 
+# 빌드(CI) 시 이 값이 릴리스 번호로 교체됩니다. 소스로 실행하면 0.
+PC_VERSION = 0
+REPO = "akskekekdk/autoclicker"
+
 SAVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "points.json")
+
+
+def is_frozen():
+    """PyInstaller 로 만든 exe 로 실행 중인지."""
+    return getattr(sys, "frozen", False)
+
+
+def fetch_latest_pc():
+    """릴리스 목록에서 pc-v<번호> 중 가장 높은 exe 릴리스를 찾는다. (버전, 다운로드URL) 또는 None."""
+    url = f"https://api.github.com/repos/{REPO}/releases?per_page=50"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                               "User-Agent": "semiclicker-pc"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r)
+    best = None
+    for rel in data:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = rel.get("tag_name", "")
+        if not tag.startswith("pc-v"):
+            continue
+        try:
+            ver = int(tag[4:])
+        except ValueError:
+            continue
+        for a in rel.get("assets", []):
+            if a.get("name", "").endswith(".exe"):
+                if best is None or ver > best[0]:
+                    best = (ver, a["browser_download_url"])
+                break
+    return best
 
 
 class AutoClicker:
@@ -50,6 +88,7 @@ class AutoClicker:
         tk.Button(top, text="－ 선택 삭제", command=self.delete_selected).pack(side="left", padx=6)
         tk.Button(top, text="▲", width=3, command=lambda: self.move_selected(-1)).pack(side="left")
         tk.Button(top, text="▼", width=3, command=lambda: self.move_selected(1)).pack(side="left")
+        tk.Button(top, text="⚙ 설정/업데이트", command=self.open_settings).pack(side="right")
 
         cols = ("no", "x", "y", "delay", "clicks")
         self.tree = ttk.Treeview(self.root, columns=cols, show="headings", height=12)
@@ -221,6 +260,77 @@ class AutoClicker:
         self.repeat_var.set(str(data.get("repeat", "0")))
         self.loopdelay_var.set(str(data.get("loopdelay", "0")))
         self._refresh()
+
+    # ---------------- 설정 / 업데이트 ----------------
+    def open_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title("설정 / 업데이트")
+        win.geometry("360x200")
+        win.transient(self.root)
+        tk.Label(win, text=f"현재 버전: PC v{PC_VERSION}", font=("", 12, "bold")).pack(pady=(16, 4))
+        info = tk.Label(win, text="업데이트를 확인하려면 아래 버튼을 누르세요.", fg="#555")
+        info.pack(pady=4)
+        btn = tk.Button(win, text="업데이트 확인", width=18)
+        btn.pack(pady=8)
+
+        def check():
+            btn.config(state="disabled")
+            info.config(text="확인 중…")
+
+            def work():
+                try:
+                    latest = fetch_latest_pc()
+                except Exception as e:
+                    self.root.after(0, lambda: (info.config(text=f"확인 실패: {e}"),
+                                                btn.config(state="normal")))
+                    return
+                if not latest:
+                    self.root.after(0, lambda: (info.config(text="아직 PC 릴리스가 없습니다."),
+                                                btn.config(state="normal")))
+                    return
+                ver, url = latest
+                if ver <= PC_VERSION:
+                    self.root.after(0, lambda: (info.config(text=f"최신입니다 (PC v{PC_VERSION})."),
+                                                btn.config(state="normal")))
+                    return
+                self.root.after(0, lambda: self._offer_update(win, info, btn, ver, url))
+            threading.Thread(target=work, daemon=True).start()
+
+        btn.config(command=check)
+        if not is_frozen():
+            tk.Label(win, text="(소스(.py)로 실행 중 — 자동 교체는 exe에서만 됩니다)",
+                     fg="#c62828", wraplength=320).pack(pady=4)
+
+    def _offer_update(self, win, info, btn, ver, url):
+        info.config(text=f"새 버전 PC v{ver} 있음!")
+        btn.config(state="normal", text=f"v{ver} 설치", command=lambda: self._do_update(ver, url))
+
+    def _do_update(self, ver, url):
+        if not is_frozen():
+            messagebox.showinfo("안내",
+                                "소스(.py)로 실행 중입니다. exe로 받은 경우에만 자동 교체됩니다.\n"
+                                "GitHub Releases 에서 최신 exe 를 직접 받으세요.")
+            return
+        try:
+            cur = sys.executable
+            folder = os.path.dirname(cur)
+            new = os.path.join(folder, "SemiClicker_new.exe")
+            urllib.request.urlretrieve(url, new)
+            bat = os.path.join(folder, "_update.bat")
+            with open(bat, "w", encoding="utf-8") as f:
+                f.write(
+                    "@echo off\r\n"
+                    "timeout /t 2 /nobreak >nul\r\n"
+                    f'move /y "{new}" "{cur}" >nul\r\n'
+                    f'start "" "{cur}"\r\n'
+                    'del "%~f0"\r\n'
+                )
+            subprocess.Popen(["cmd", "/c", bat],
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.stop()
+            self.root.after(300, self.root.destroy)
+        except Exception as e:
+            messagebox.showerror("업데이트 실패", str(e))
 
     # ---------------- 전역 단축키 ----------------
     def _install_hotkeys(self):
