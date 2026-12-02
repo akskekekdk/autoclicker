@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
@@ -34,26 +35,37 @@ object Updater {
     fun currentVersionName(ctx: Context): String =
         ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
 
-    /** 네트워크 작업이므로 백그라운드 스레드에서 호출. 실패 시 예외. */
+    /**
+     * 네트워크 작업이므로 백그라운드 스레드에서 호출. 실패 시 예외.
+     * GitHub의 'latest' 포인터는 태그 정렬 문제로 안 넘어갈 때가 있어(예: v99가 v100보다 최신으로 보임),
+     * 릴리스 '목록'에서 버전 번호가 가장 높은 것(apk 첨부된 것)을 직접 고른다.
+     */
     fun fetchLatest(): Release? {
-        val conn = URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection
+        val conn = URL("https://api.github.com/repos/$REPO/releases?per_page=50").openConnection() as HttpURLConnection
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.connectTimeout = 10_000
         conn.readTimeout = 10_000
         try {
             if (conn.responseCode == 404) return null // 아직 릴리스 없음
             if (conn.responseCode != 200) throw IllegalStateException("HTTP ${conn.responseCode}")
-            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-            val tag = json.getString("tag_name")
-            val code = tag.removePrefix("v").toLongOrNull() ?: return null
-            val assets = json.getJSONArray("assets")
-            for (i in 0 until assets.length()) {
-                val a = assets.getJSONObject(i)
-                if (a.getString("name").endsWith(".apk")) {
-                    return Release(code, tag, a.getString("browser_download_url"))
+            val arr = JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
+            var best: Release? = null
+            for (i in 0 until arr.length()) {
+                val rel = arr.getJSONObject(i)
+                if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue
+                val tag = rel.optString("tag_name", "")
+                val code = tag.removePrefix("v").toLongOrNull() ?: continue
+                if (best != null && code <= best.versionCode) continue
+                val assets = rel.optJSONArray("assets") ?: continue
+                for (j in 0 until assets.length()) {
+                    val a = assets.getJSONObject(j)
+                    if (a.getString("name").endsWith(".apk")) {
+                        best = Release(code, tag, a.getString("browser_download_url"))
+                        break
+                    }
                 }
             }
-            return null
+            return best
         } finally {
             conn.disconnect()
         }
