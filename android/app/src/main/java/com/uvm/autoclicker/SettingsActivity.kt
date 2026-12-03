@@ -52,6 +52,8 @@ class SettingsActivity : Activity() {
     private lateinit var stopModeGroup: RadioGroup
     private lateinit var highlightCheck: CheckBox
     private lateinit var maxSpeedCheck: CheckBox
+    private lateinit var gameSyncCheck: CheckBox
+    private lateinit var gameFramesEdit: EditText
     private lateinit var swipeDebugCheck: CheckBox
     private lateinit var splitTapsCheck: CheckBox
     private lateinit var tapDurationEdit: EditText
@@ -192,6 +194,11 @@ class SettingsActivity : Activity() {
             maxSpeedCheck = CheckBox(this@SettingsActivity).apply { text = "최고 속도 모드 (누르는 시간 자동 단축·깜빡임 없음·정지 버튼 느려짐 → 볼륨 키로 정지)" }
             addView(maxSpeedCheck)
             addView(hint("터치 누르는 시간이 작을수록 연타가 빨라집니다. 가끔 안 먹히면 50~100으로 늘리세요. 최고 속도 모드에서는 볼륨 키로 정지하세요. ‘랜덤 딜레이 ±%’는 이제 각 포인트를 눌러서 포인트마다 따로 설정합니다 (매크로마다 저장됨)."))
+            gameSyncCheck = CheckBox(this@SettingsActivity).apply { text = "게임 모드 (화면 주사율에 맞춰 연타 → 게임에서 실제 인식 수 최대)" }
+            addView(gameSyncCheck)
+            gameFramesEdit = numberEdit()
+            addView(row("게임 모드: 탭당 프레임 수 (1=가장 빠름)", gameFramesEdit))
+            addView(hint("게임은 매 프레임에 한 번만 입력을 읽어서, 프레임보다 빨리 눌러도 인식되지 않고 합쳐집니다. 게임 모드는 주사율(예: 60Hz면 초당 ~60회)에 맞춰 눌러 실제로 세어지는 탭을 최대화합니다. ‘탭당 프레임 수’가 1이면 가장 빠르고, 게임이 탭을 놓치면 2~3으로 올리세요(조금 느려지지만 더 확실히 인식). 볼륨 키로 정지하세요."))
             splitTapsCheck = CheckBox(this@SettingsActivity).apply { text = "여러 위치 따로 보내기 (느려짐 · 안전)" }
             addView(splitTapsCheck)
             addView(hint("기본은 꺼짐 — 여러 포인트(서로 다른 위치)를 한 번에 묶어 보내 2개 이상이어도 1개처럼 빠릅니다. 일부 게임에서 첫 포인트만 눌리고 뒤 포인트가 안 눌리면 이 옵션을 켜세요(위치마다 따로 보내 안전하지만 느려집니다)."))
@@ -348,6 +355,8 @@ class SettingsActivity : Activity() {
         }
         highlightCheck.isChecked = config.highlightRun
         maxSpeedCheck.isChecked = config.maxSpeed
+        gameSyncCheck.isChecked = config.gameSync
+        gameFramesEdit.setText(config.gameFramesPerTap.toString())
         swipeDebugCheck.isChecked = config.swipeDebug
         splitTapsCheck.isChecked = config.splitDistinctTaps
         tapDurationEdit.setText(config.tapDurationMs.toString())
@@ -537,6 +546,13 @@ class SettingsActivity : Activity() {
             ?: StopMode.ANY_TOUCH
         latest.highlightRun = highlightCheck.isChecked
         latest.maxSpeed = maxSpeedCheck.isChecked
+        val gameFrames = gameFramesEdit.text.toString().ifBlank { "1" }.toIntOrNull()
+        if (gameFrames == null || gameFrames < 1 || gameFrames > 10) {
+            Toast.makeText(this, "게임 모드 탭당 프레임 수는 1~10 사이로 입력하세요", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        latest.gameSync = gameSyncCheck.isChecked
+        latest.gameFramesPerTap = gameFrames
         latest.swipeDebug = swipeDebugCheck.isChecked
         latest.splitDistinctTaps = splitTapsCheck.isChecked
         latest.tapDurationMs = tapDuration

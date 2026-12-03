@@ -83,6 +83,10 @@ class ClickService : AccessibilityService() {
         private const val BATCH_WINDOW_FAST_MS = 1000L
         /** 최고 속도 모드에서 터치 누르는 시간의 상한(ms). 길게 눌러 생기는 병목을 없앤다. */
         private const val FAST_TAP_MS = 5L
+        /** 게임 모드: 주사율을 못 읽을 때 쓰는 기본 프레임 수(60Hz 가정) */
+        private const val DEFAULT_REFRESH_HZ = 60f
+        /** 게임 모드에서 탭 하나당 최소로 유지하는 누름 시간(ms). 프레임이 매우 빠른 기기 안전장치 */
+        private const val GAME_MIN_TAP_MS = 2L
         /** 서로 다른 위치의 포인트로 넘어갈 때 두는 최소 간격(ms). 너무 빠르면 게임이 둘째 터치를 놓친다. */
         private const val MIN_DISTINCT_TAP_MS = 35L
         /**
@@ -2330,6 +2334,16 @@ class ClickService : AccessibilityService() {
         return (ms - d + Random.nextLong(2 * d + 1)).coerceAtLeast(0)
     }
 
+    /** 현재 화면 주사율 기준 한 프레임의 길이(ms). 못 읽으면 60Hz로 가정한다. */
+    private fun frameMs(): Double {
+        val hz = try {
+            @Suppress("DEPRECATION")
+            val r = if (::wm.isInitialized) wm.defaultDisplay?.refreshRate ?: DEFAULT_REFRESH_HZ else DEFAULT_REFRESH_HZ
+            if (r >= 20f) r else DEFAULT_REFRESH_HZ
+        } catch (_: Exception) { DEFAULT_REFRESH_HZ }
+        return 1000.0 / hz
+    }
+
     /**
      * 다음 동작 여러 개를 하나의 제스처로 묶어 보낸다. 터치마다 따로 보내면 생기는
      * 지연이 사라져 연타가 빨라진다. 정지가 늦어지지 않도록 묶음 길이는 BATCH_WINDOW_MS로 제한한다.
@@ -2350,11 +2364,35 @@ class ClickService : AccessibilityService() {
             }
             return
         }
-        val wantStrokes = if (config.maxSpeed) MAX_BATCH_STROKES_FAST else MAX_BATCH_STROKES
+        // 게임 모드/최고 속도 모드는 한 묶음에 더 많은 터치를 더 긴 창으로 담는다
+        val fast = config.maxSpeed || config.gameSync
+        val wantStrokes = if (fast) MAX_BATCH_STROKES_FAST else MAX_BATCH_STROKES
         val maxStrokes = minOf(wantStrokes, GestureDescription.getMaxStrokeCount())
-        val windowMs = if (config.maxSpeed) BATCH_WINDOW_FAST_MS else BATCH_WINDOW_MS
-        // 최고 속도 모드에서는 누르는 시간을 짧게 눌러(상한 FAST_TAP_MS) 연타 속도를 끌어올린다
-        val tapMs = if (config.maxSpeed) minOf(config.tapDurationMs, FAST_TAP_MS) else config.tapDurationMs
+        val windowMs = if (fast) BATCH_WINDOW_FAST_MS else BATCH_WINDOW_MS
+        // 게임 모드: 연타를 화면 주사율(프레임)에 맞춰 보낸다. 프레임보다 빨리 누르면 한 프레임 안의
+        // 여러 탭이 합쳐지거나 누락되므로, 프레임당 1탭(또는 N프레임당 1탭)이 실제 인식 수를 최대로 만든다.
+        val framesPerTap = config.gameFramesPerTap.coerceIn(1, 10)
+        val frame = if (config.gameSync) frameMs() else 0.0
+        // down(누름) 시간과 탭 사이 빈 시간을 프레임 길이로 나눠 잡는다
+        val gameDownMs: Long
+        val gameGapMs: Long
+        if (config.gameSync) {
+            if (framesPerTap <= 1) {
+                // 1프레임당 1탭: 반 프레임 누르고 반 프레임 쉰다 (down 엣지가 매 프레임 생김)
+                gameDownMs = Math.round(frame * 0.5).coerceAtLeast(GAME_MIN_TAP_MS)
+                gameGapMs = Math.round(frame * 0.5).coerceAtLeast(GAME_MIN_TAP_MS)
+            } else {
+                // N프레임당 1탭: 한 프레임 꽉 누르고 나머지 프레임은 비워 둔다 (가장 확실하게 인식)
+                gameDownMs = Math.round(frame).coerceAtLeast(GAME_MIN_TAP_MS)
+                gameGapMs = Math.round(frame * (framesPerTap - 1)).coerceAtLeast(GAME_MIN_TAP_MS)
+            }
+        } else { gameDownMs = 0L; gameGapMs = 0L }
+        // 누르는 시간: 게임 모드는 프레임 기준, 최고 속도는 짧게(상한 FAST_TAP_MS), 그 외엔 설정값
+        val tapMs = when {
+            config.gameSync -> gameDownMs
+            config.maxSpeed -> minOf(config.tapDurationMs, FAST_TAP_MS)
+            else -> config.tapDurationMs
+        }
         val builder = GestureDescription.Builder()
         val highlights = mutableListOf<Pair<Long, Int>>()
         var t = 0L
@@ -2435,7 +2473,9 @@ class ClickService : AccessibilityService() {
                 if (point.action != Action.TAP) batchHasSwipe = true
             }
             steps++
-            var gap = jitter(point.delayMs, point.randomPercent)
+            // 게임 모드에서 같은 자리를 연타할 때는 프레임에 맞춘 간격을 쓴다(사용자 지연 대신).
+            var gap = if (config.gameSync && point.action == Action.TAP) gameGapMs
+                      else jitter(point.delayMs, point.randomPercent)
             if (timed) {
                 // 예약 포인트도 반복 횟수만큼, 매번 대기 시간을 두고 실행한다
                 timedRepeat++
@@ -2508,7 +2548,7 @@ class ClickService : AccessibilityService() {
         // 마지막으로 실제 실행한 동작이 끝난 뒤부터 이번 묶음이 끝날 때까지 남은 시간
         val waitAfter = t - lastStrokeEnd
 
-        if (config.highlightRun && !config.maxSpeed) {
+        if (config.highlightRun && !config.maxSpeed && !config.gameSync) {
             highlights.forEach { (at, i) ->
                 handler.postDelayed({
                     if (!running) return@postDelayed
@@ -2555,10 +2595,10 @@ class ClickService : AccessibilityService() {
             handler.postDelayed({ afterBatch() }, t)
             return
         }
-        var nextGap = if (config.maxSpeed) waitAfter else waitAfter.coerceAtLeast(MIN_BATCH_GAP_MS)
+        var nextGap = if (config.maxSpeed || config.gameSync) waitAfter else waitAfter.coerceAtLeast(MIN_BATCH_GAP_MS)
         if (swipeLead > 0) nextGap = nextGap.coerceAtLeast(swipeLead)
-        // 최고 속도 모드가 아니면, 실제 터치(정지 버튼)가 들어가도록 주기적으로 한 번 더 길게 쉰다
-        if (!config.maxSpeed) {
+        // 최고 속도·게임 모드가 아니면, 실제 터치(정지 버튼)가 들어가도록 주기적으로 한 번 더 길게 쉰다
+        if (!config.maxSpeed && !config.gameSync) {
             val nowMs = SystemClock.uptimeMillis()
             if (nowMs - lastBreatheAt >= BREATHE_EVERY_MS) {
                 lastBreatheAt = nowMs
