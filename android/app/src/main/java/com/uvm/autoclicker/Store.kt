@@ -320,6 +320,20 @@ object Store {
         }
     }
 
+    // ------------------------------------------------------------- 크래시 기록(진단용)
+    // 로그캣을 못 보는 사용자 기기의 오류를 설정 화면에서 바로 읽을 수 있게 저장한다.
+    private const val CRASH_KEY = "last_crash"
+
+    fun recordCrash(ctx: Context, text: String) {
+        try { prefs(ctx).edit().putString(CRASH_KEY, text).apply() } catch (_: Exception) {}
+    }
+
+    fun lastCrash(ctx: Context): String? = prefs(ctx).getString(CRASH_KEY, null)
+
+    fun clearCrash(ctx: Context) {
+        try { prefs(ctx).edit().remove(CRASH_KEY).apply() } catch (_: Exception) {}
+    }
+
     /** 저장된 매크로의 포인트와 실행 설정을 cfg에 덮어쓴다. 없으면 false. */
     fun applyMacro(ctx: Context, name: String, cfg: Config): Boolean {
         val o = macros(ctx).optJSONObject(name) ?: return false

@@ -56,6 +56,8 @@ class ClickService : AccessibilityService() {
         var instance: ClickService? = null
             private set
 
+        @Volatile private var crashRecorderInstalled = false
+
         private const val MARKER_DP = 48
         private const val NOTIF_CHANNEL = "autoclicker_run"
         private const val NOTIF_ID = 1001
@@ -192,23 +194,51 @@ class ClickService : AccessibilityService() {
     private val markerPx by lazy { dp(MARKER_DP) }
 
     // ------------------------------------------------------------ lifecycle
+    /** 어디서 죽든(비동기 포함) 스택트레이스를 저장해 설정 화면에서 읽을 수 있게 한다. 한 번만 설치. */
+    private fun installCrashRecorder() {
+        if (crashRecorderInstalled) return
+        crashRecorderInstalled = true
+        val appCtx = applicationContext
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                Store.recordCrash(appCtx, "비정상 종료\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw")
+            } catch (_: Throwable) {}
+            prev?.uncaughtException(thread, e)
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        config = Store.load(this)
-        // registerReceiver(수신기, 필터, 플래그) 3-인자 형태는 API 26부터라 안드로이드 7에서 쓰면
-        // NoSuchMethodError로 접근성 켜는 순간 앱이 죽는다. 33 미만에선 2-인자 형태를 쓴다.
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP), Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP))
+        installCrashRecorder()
+        // 접근성 켤 때 어디서든 예외가 나면 서비스가 죽어 접근성이 자동으로 꺼진다.
+        // 오류를 기록해 설정 화면에서 읽을 수 있게 하고, 서비스는 살려 둔다(진단용).
+        try {
+            instance = this
+            wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            config = Store.load(this)
+            // registerReceiver(수신기, 필터, 플래그) 3-인자 형태는 API 26부터라 안드로이드 7에서 쓰면
+            // NoSuchMethodError로 접근성 켜는 순간 앱이 죽는다. 33 미만에선 2-인자 형태를 쓴다.
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(stopReceiver, IntentFilter(ACTION_STOP), Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(stopReceiver, IntentFilter(ACTION_STOP))
+            }
+            // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
+            registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
+            showPanel()
+            refreshLicense() // 승인 목록을 조용히 갱신 (승인/차단 반영)
+        } catch (e: Throwable) {
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                Store.recordCrash(this, "접근성 시작(onServiceConnected) 오류\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw")
+                Toast.makeText(this, "시작 오류: ${e.javaClass.simpleName}: ${e.message} (설정 화면에 기록됨)", Toast.LENGTH_LONG).show()
+            } catch (_: Throwable) {}
         }
-        // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
-        registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
-        showPanel()
-        refreshLicense() // 승인 목록을 조용히 갱신 (승인/차단 반영)
     }
 
     /** 승인 목록을 백그라운드로 확인해 캐시를 갱신한다. */

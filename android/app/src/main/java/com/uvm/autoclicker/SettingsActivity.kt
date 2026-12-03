@@ -87,6 +87,27 @@ class SettingsActivity : Activity() {
             setPadding(dp(4), dp(4), 0, dp(12))
         })
 
+        // 지난 오류(있으면) — 진단용. 접근성 켤 때 죽었던 오류를 여기서 읽어 보낼 수 있다.
+        Store.lastCrash(this)?.let { crash ->
+            card("⚠ 지난 오류 (개발자에게 복사해 보내주세요)").apply {
+                addView(TextView(this@SettingsActivity).apply {
+                    text = crash
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#B71C1C"))
+                    setTextIsSelectable(true)
+                })
+                addView(button("오류 복사") {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("crash", crash))
+                    Toast.makeText(this@SettingsActivity, "오류를 복사했습니다", Toast.LENGTH_SHORT).show()
+                })
+                addView(button("오류 기록 지우기") {
+                    Store.clearCrash(this@SettingsActivity)
+                    Toast.makeText(this@SettingsActivity, "지웠습니다 (화면을 다시 열면 사라집니다)", Toast.LENGTH_SHORT).show()
+                })
+            }
+        }
+
         // 앱 업데이트
         card("앱 업데이트").apply {
             updateText = text("현재 버전 ${Updater.currentVersionName(this@SettingsActivity)}")
