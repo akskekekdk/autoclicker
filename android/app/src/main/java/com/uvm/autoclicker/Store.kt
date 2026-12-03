@@ -70,6 +70,8 @@ data class ClickPoint(
     var randomPercent: Int = 0,
     /** 이 포인트를 '연속 반복 횟수' 대신 이 시간(초) 동안 반복한다. 0 = 횟수(taps)를 사용. */
     var repeatSec: Int = 0,
+    /** 이 포인트만의 누르는 시간(ms). 0 = 전체 설정(Config.tapDurationMs)을 따른다. */
+    var tapDurationMs: Long = 0,
 )
 
 data class Config(
@@ -354,7 +356,7 @@ object Store {
         cfg.maxRunSeconds = m.maxRunSeconds
         cfg.tapDurationMs = m.tapDurationMs
         cfg.startDelaySec = m.startDelaySec
-        cfg.endMacro = m.endMacro
+        cfg.endMacro = "" // 종료 매크로 기능 제거: 매크로를 불러와도 되살리지 않는다
         cfg.sessions = m.sessions.map { it.copy() }.toMutableList()
         cfg.screenW = m.screenW
         cfg.screenH = m.screenH
@@ -386,6 +388,7 @@ object Store {
                 p.optBoolean("ending", false),
                 p.optInt("randomPercent", 0).coerceIn(0, 100),
                 p.optInt("repeatSec", 0).coerceAtLeast(0),
+                p.optLong("tapDurationMs", 0L).coerceIn(0, 2000),
             )
         }
         return Config(
@@ -404,7 +407,7 @@ object Store {
             o.optBoolean("panelHorizontal", false),
             o.optString("currentMacro", ""),
             o.optInt("startDelaySec", 0).coerceAtLeast(0),
-            endMacro = o.optString("endMacro", ""),
+            endMacro = "", // 종료 매크로 기능 제거: 저장된 값이 있어도 무시한다
             run {
                 val a = o.optJSONArray("sessions") ?: JSONArray()
                 MutableList(a.length()) { i ->
@@ -437,6 +440,7 @@ object Store {
                     .put("groupSize", it.groupSize).put("groupRepeat", it.groupRepeat)
                     .put("ending", it.ending).put("randomPercent", it.randomPercent)
                     .put("repeatSec", it.repeatSec)
+                    .put("tapDurationMs", it.tapDurationMs)
             )
         }
         return JSONObject()

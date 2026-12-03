@@ -827,6 +827,7 @@ class ClickService : AccessibilityService() {
         val chanceInput = numberInput(point.chance)
         val randomInput = numberInput(point.randomPercent)
         val repeatSecInput = numberInput(point.repeatSec)
+        val tapDurInput = numberInput(point.tapDurationMs)
         val groupSizeInput = numberInput(point.groupSize)
         val groupRepeatInput = numberInput(point.groupRepeat)
         // 시/분/초 입력 한 줄
@@ -909,6 +910,8 @@ class ClickService : AccessibilityService() {
             addView(chanceInput)
             addView(label("랜덤 딜레이 ±% (0 = 끔. 예: 30이면 대기 100ms가 70~130ms로 매번 달라짐)"))
             addView(randomInput)
+            addView(label("누르는 시간 (ms, 0 = 전체 설정값 사용. 이 포인트만 따로 지정)"))
+            addView(tapDurInput)
         }
         val groupBox = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
@@ -1037,6 +1040,7 @@ class ClickService : AccessibilityService() {
                     point.chance = chance
                     point.randomPercent = (randomInput.text.toString().toIntOrNull() ?: 0).coerceIn(0, 100)
                     point.repeatSec = (repeatSecInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
+                    point.tapDurationMs = (tapDurInput.text.toString().toLongOrNull() ?: 0L).coerceIn(0, 2000)
                     point.ending = endingCheck.isChecked
                     point.scheduled = scheduledCheck.isChecked
                     point.startSec = startSec
@@ -1345,22 +1349,6 @@ class ClickService : AccessibilityService() {
         config.sessions.forEach { addRow(it.startSec, it.repeats, it.macro) }
 
         val keepAlive = numberInput(config.keepAliveSec, 56)
-        // 종료 매크로 선택
-        var endMacroSel = config.endMacro
-        val endMacroBtn = android.widget.Button(theme)
-        endMacroBtn.text = "종료 매크로: " + (endMacroSel.ifEmpty { "없음" })
-        endMacroBtn.setOnClickListener {
-            val names = Store.macroNames(this@ClickService)
-            val items = (listOf("없음") + names).toTypedArray()
-            overlayDialog(
-                AlertDialog.Builder(theme)
-                    .setTitle("전체 반복 뒤 마지막에 실행할 매크로")
-                    .setItems(items) { _, which ->
-                        endMacroSel = if (which == 0) "" else items[which]
-                        endMacroBtn.text = "종료 매크로: " + (endMacroSel.ifEmpty { "없음" })
-                    }
-            ).show()
-        }
         val addBtn = TextView(theme).apply {
             text = "＋ 세션 추가"
             setPadding(0, dp(8), 0, dp(8))
@@ -1369,14 +1357,7 @@ class ClickService : AccessibilityService() {
         val box = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), 0)
-            addView(TextView(theme).apply {
-                text = "■ 종료 매크로 (전체 반복이 끝난 뒤, 그 매크로에 저장된 반복 횟수만큼 실행 · 검정 원)"
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setPadding(0, dp(4), 0, dp(4))
-            })
-            addView(endMacroBtn)
-            addView(small("눌러서 '없음' 또는 미리 저장해 둔 매크로를 고릅니다. 💾 '현재 상태 저장'을 누르면 매크로에 함께 저장됩니다.\n"))
-            addView(small("\n예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간에 실행합니다. 다음 세션 시간이 되면 앞 매크로가 실행 중이어도 끊고 그 매크로로 바꿉니다(선점). '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
+            addView(small("예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간에 실행합니다. 다음 세션 시간이 되면 앞 매크로가 실행 중이어도 끊고 그 매크로로 바꿉니다(선점). '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
             addView(rowsBox)
             addView(addBtn)
             addView(small("대기 중 유지 탭 간격 (초, 0=끔). 대기 동안 1번 포인트를 눌러 게임이 끊기는 것을 막습니다. (모든 매크로 공통)"))
@@ -1411,7 +1392,7 @@ class ClickService : AccessibilityService() {
                         Toast.makeText(this, "유지 탭 간격은 0 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
                         return@setPositiveButton
                     }
-                    config.endMacro = endMacroSel
+                    config.endMacro = "" // 종료 매크로 기능 제거: 예약 저장 시 항상 비운다
                     config.sessions = newSessions
                     config.keepAliveSec = ka
                     Store.save(this, config)
@@ -2399,9 +2380,12 @@ class ClickService : AccessibilityService() {
             val path = Path().apply { moveTo(p[0], p[1]) }
             var destX = p[0]
             var destY = p[1]
+            // 포인트가 자기 '누르는 시간'을 지정했으면(>0) 그 값을 쓴다(최고 속도 모드여도 존중).
+            // 지정하지 않았으면(0) 전체 설정값(tapMs)을 따른다.
+            val pointTapMs = if (point.tapDurationMs > 0) point.tapDurationMs else tapMs
             val duration = when (point.action) {
-                Action.TAP -> tapMs
-                Action.BACK -> tapMs // 뒤로가기는 제스처가 아니므로 짧게 잡는다
+                Action.TAP -> pointTapMs
+                Action.BACK -> pointTapMs // 뒤로가기는 제스처가 아니므로 짧게 잡는다
                 else -> {
                     // 밀기: 시작점에서 정한 방향으로 이동 (화면 밖으로 나가지 않게 제한)
                     val d = dp(point.swipeDp).toFloat()
