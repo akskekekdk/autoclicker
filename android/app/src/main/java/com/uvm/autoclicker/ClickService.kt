@@ -197,8 +197,14 @@ class ClickService : AccessibilityService() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         config = Store.load(this)
-        registerReceiver(stopReceiver, IntentFilter(ACTION_STOP),
-            if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0)
+        // registerReceiver(수신기, 필터, 플래그) 3-인자 형태는 API 26부터라 안드로이드 7에서 쓰면
+        // NoSuchMethodError로 접근성 켜는 순간 앱이 죽는다. 33 미만에선 2-인자 형태를 쓴다.
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP), Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP))
+        }
         // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
         registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
         showPanel()
