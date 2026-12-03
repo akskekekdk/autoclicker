@@ -119,14 +119,6 @@ data class Config(
      * true=위치마다 제스처를 나눠 보냄(느리지만 안전) → 첫 탭의 화면 전환으로 뒤 탭이 취소되는 게임에서 사용.
      */
     var splitDistinctTaps: Boolean = false,
-    /**
-     * 게임 모드: 연타를 화면 주사율(프레임)에 맞춰 보낸다.
-     * 게임은 매 프레임에 한 번 입력을 읽으므로, 프레임보다 빨리 눌러 봐야 한 프레임 안의
-     * 여러 탭이 하나로 합쳐지거나 누락된다. 프레임에 맞춰 눌러야 실제 인식 수가 최대가 된다.
-     */
-    var gameSync: Boolean = false,
-    /** 게임 모드에서 탭 하나가 차지하는 프레임 수. 1=가장 빠름(주사율만큼). 게임이 놓치면 2~3으로 올린다. */
-    var gameFramesPerTap: Int = 1,
 )
 
 object Store {
@@ -430,8 +422,6 @@ object Store {
             o.optInt("screenW", 0),
             o.optInt("screenH", 0),
             o.optBoolean("splitDistinctTaps", false),
-            o.optBoolean("gameSync", false),
-            o.optInt("gameFramesPerTap", 1).coerceIn(1, 10),
         )
     }
 
@@ -474,7 +464,5 @@ object Store {
             .put("screenW", cfg.screenW)
             .put("screenH", cfg.screenH)
             .put("splitDistinctTaps", cfg.splitDistinctTaps)
-            .put("gameSync", cfg.gameSync)
-            .put("gameFramesPerTap", cfg.gameFramesPerTap)
     }
 }
