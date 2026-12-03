@@ -1862,8 +1862,8 @@ class ClickService : AccessibilityService() {
         applySessionMacro(scheduleSessions[target])
         activeRepeat = scheduleSessions[target].repeats
         val name = scheduleSessions[target].macro.ifEmpty { "현재 매크로" }
-        diag("세션${target + 1} 시작: $name")
-        Toast.makeText(this, "${target + 1}번 세션 실행: $name (${config.points.size}개 포인트, ${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})", Toast.LENGTH_LONG).show()
+        // 세션 시작 알림은 진단(동작 진단)일 때만. 평소엔 아무 창도 띄우지 않는다(속도/방해 최소화).
+        diag("세션${target + 1} 시작: $name (${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
         beginRun()
     }
 
