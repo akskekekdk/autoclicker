@@ -24,6 +24,12 @@ import android.widget.Toast
 /** 설정 화면 (패널의 ⚙ 또는 접근성이 꺼져 있을 때): 권한 안내, 반복 설정, 포인트별 대기 시간 편집. UI는 코드로 구성. */
 class SettingsActivity : Activity() {
 
+    companion object {
+        /** 지금 화면에 떠 있는 설정창. 패널 ⚙ 버튼으로 토글해 닫기 위해 참조한다. (포그라운드일 때만 non-null) */
+        @Volatile
+        var instance: SettingsActivity? = null
+    }
+
     private lateinit var root: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var panelBtn: Button
@@ -327,6 +333,7 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        instance = this
         config = Store.load(this)
         repeatEdit.setText(config.repeat.toString())
         loopDelayEdit.setText(config.loopDelayMs.toString())
@@ -357,7 +364,13 @@ class SettingsActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        if (instance === this) instance = null
         save()
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
     }
 
     private fun renderStatus() {

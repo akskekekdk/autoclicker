@@ -1684,6 +1684,12 @@ class ClickService : AccessibilityService() {
     }
 
     private fun openSettings() {
+        // 설정창이 이미 떠 있으면 다시 닫아 원래 화면으로 돌아간다 (⚙ 버튼 토글).
+        val open = SettingsActivity.instance
+        if (open != null) {
+            open.finish()
+            return
+        }
         stop()
         startActivity(Intent(this, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
