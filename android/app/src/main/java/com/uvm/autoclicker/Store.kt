@@ -1,6 +1,7 @@
 package com.uvm.autoclicker
 
 import android.content.Context
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -8,7 +9,7 @@ import org.json.JSONObject
 const val DEFAULT_TAP_DURATION_MS = 1L
 
 /** "새 포인트 기본 대기 시간"의 초기값 (설정 화면에서 바꿀 수 있음) */
-const val DEFAULT_DELAY_MS = 0L
+const val DEFAULT_DELAY_MS = 1L
 
 /** 실행을 멈추는 방법 */
 enum class StopMode(val label: String) {
@@ -107,6 +108,8 @@ data class Config(
     var maxRunSeconds: Int = 0,
     /** 빠른 기본값(최고 속도·대기 0·누르는 시간 1)을 기존 설정에 한 번 적용했는지 */
     var fastDefaultsApplied: Boolean = false,
+    /** 동작 진단을 기본 꺼짐으로 한 번 초기화했는지 (기존 사용자의 켜짐 상태를 끄기 위함) */
+    var diagReset: Boolean = false,
 )
 
 object Store {
@@ -127,9 +130,15 @@ object Store {
         // 빠른 기본값을 기존 사용자 설정에 한 번만 적용한다 (이후엔 사용자가 자유롭게 바꿀 수 있음)
         if (!cfg.fastDefaultsApplied) {
             cfg.maxSpeed = true
-            cfg.defaultDelayMs = 0
+            cfg.defaultDelayMs = 1
             cfg.tapDurationMs = 1
             cfg.fastDefaultsApplied = true
+            save(ctx, cfg)
+        }
+        // 동작 진단은 기본 꺼짐: 기존에 켜져 있던 사용자도 한 번 끈다
+        if (!cfg.diagReset) {
+            cfg.swipeDebug = false
+            cfg.diagReset = true
             save(ctx, cfg)
         }
         return cfg
@@ -160,6 +169,62 @@ object Store {
     fun deleteMacro(ctx: Context, name: String) {
         val all = macros(ctx).apply { remove(name) }
         prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
+        setFavorite(ctx, name, false) // 삭제한 매크로는 즐겨찾기에서도 뺀다
+    }
+
+    // ------------------------------------------------------------- favorites
+    // 즐겨찾기(별★) 매크로 이름 집합. 목록에서 위로 올라오고 ★로 표시된다.
+    private const val FAVORITES_KEY = "macro_favorites"
+
+    fun favoriteNames(ctx: Context): Set<String> =
+        try {
+            val a = JSONArray(prefs(ctx).getString(FAVORITES_KEY, "[]"))
+            (0 until a.length()).map { a.getString(it) }.toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+
+    fun isFavorite(ctx: Context, name: String): Boolean = name in favoriteNames(ctx)
+
+    fun setFavorite(ctx: Context, name: String, favorite: Boolean) {
+        val set = favoriteNames(ctx).toMutableSet()
+        if (favorite) set.add(name) else set.remove(name)
+        prefs(ctx).edit().putString(FAVORITES_KEY, JSONArray(set.toList()).toString()).apply()
+    }
+
+    // --------------------------------------------------------- 매크로 공유(내보내기/가져오기)
+    // 매크로 하나를 base64 코드로 바꿔 친구에게 전달하고, 붙여넣어 불러온다.
+    private const val SHARE_PREFIX = "ACMACRO1:"
+
+    /** 저장된 매크로를 공유용 코드 문자열로 만든다. 없으면 null. */
+    fun exportMacroCode(ctx: Context, name: String): String? {
+        val macroObj = macros(ctx).optJSONObject(name) ?: return null
+        val wrapper = JSONObject()
+            .put("app", "uvm.autoclicker")
+            .put("name", name)
+            .put("macro", macroObj)
+        val bytes = wrapper.toString().toByteArray(Charsets.UTF_8)
+        return SHARE_PREFIX + Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    /** 공유 코드에 담긴 이름과 설정. */
+    data class ImportedMacro(val name: String, val config: Config)
+
+    /** 공유 코드를 해석한다. 형식이 아니거나 깨졌으면 null. */
+    fun parseMacroCode(code: String): ImportedMacro? {
+        return try {
+            // 코드 앞뒤에 다른 글자가 섞여 와도 접두어부터 찾아 쓴다
+            val raw = code.trim()
+            val start = raw.indexOf(SHARE_PREFIX)
+            if (start < 0) return null
+            val b64 = raw.substring(start + SHARE_PREFIX.length).filter { !it.isWhitespace() }
+            val json = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+            val o = JSONObject(json)
+            val macroObj = o.optJSONObject("macro") ?: return null
+            ImportedMacro(o.optString("name", ""), fromJson(macroObj))
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /** 저장된 매크로의 포인트와 실행 설정을 cfg에 덮어쓴다. 없으면 false. */
@@ -193,7 +258,7 @@ object Store {
             ClickPoint(
                 p.getInt("x"),
                 p.getInt("y"),
-                p.optLong("delayMs", DEFAULT_DELAY_MS),
+                p.optLong("delayMs", DEFAULT_DELAY_MS).coerceAtLeast(1),
                 p.optInt("taps", 1).coerceAtLeast(1),
                 Action.entries.firstOrNull { it.name == p.optString("action") } ?: Action.TAP,
                 p.optInt("swipeDp", DEFAULT_SWIPE_DP),
@@ -214,7 +279,7 @@ object Store {
             points,
             o.optInt("repeat", 0),
             o.optLong("loopDelayMs", 0),
-            o.optLong("defaultDelayMs", DEFAULT_DELAY_MS),
+            o.optLong("defaultDelayMs", DEFAULT_DELAY_MS).coerceAtLeast(1),
             run {
                 val name = o.optString("stopMode", "")
                 StopMode.entries.firstOrNull { it.name == name }
@@ -231,7 +296,7 @@ object Store {
                 val a = o.optJSONArray("sessions") ?: JSONArray()
                 MutableList(a.length()) { i ->
                     val so = a.getJSONObject(i)
-                    RunSession(so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(1), so.optString("macro", ""))
+                    RunSession(so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(0), so.optString("macro", ""))
                 }
             },
             o.optInt("keepAliveSec", 0).coerceAtLeast(0),
@@ -240,6 +305,7 @@ object Store {
             o.optBoolean("swipeDebug", false),
             o.optInt("maxRunSeconds", 0).coerceAtLeast(0),
             o.optBoolean("fastDefaultsApplied", false),
+            o.optBoolean("diagReset", false),
         )
     }
 
@@ -278,5 +344,6 @@ object Store {
             .put("swipeDebug", cfg.swipeDebug)
             .put("maxRunSeconds", cfg.maxRunSeconds)
             .put("fastDefaultsApplied", cfg.fastDefaultsApplied)
+            .put("diagReset", cfg.diagReset)
     }
 }

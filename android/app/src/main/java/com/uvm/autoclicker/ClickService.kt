@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Path
@@ -123,6 +125,12 @@ class ClickService : AccessibilityService() {
     private var resequencing = false
     private val resequenceOrder = mutableListOf<Int>()
     private var seqBtn: TextView? = null
+    /** 눈 버튼: 마커(매크로 포인트)를 화면에서 숨길지. 앱을 켤 때마다 기본값(보임)으로 시작한다. */
+    private var markersHidden = false
+    private var eyeBtn: TextView? = null
+    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 보여주는 별도 오버레이 */
+    private var scheduleView: TextView? = null
+    private var scheduleParams: WindowManager.LayoutParams? = null
     /** 실행 중 각 포인트의 화면 좌표 */
     private var targets: List<FloatArray> = emptyList()
     private var stoppedByTouchAt = 0L
@@ -194,6 +202,55 @@ class ClickService : AccessibilityService() {
         // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
         registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
         showPanel()
+        refreshLicense() // 승인 목록을 조용히 갱신 (승인/차단 반영)
+    }
+
+    /** 승인 목록을 백그라운드로 확인해 캐시를 갱신한다. */
+    private fun refreshLicense(onDone: ((Boolean?) -> Unit)? = null) {
+        Thread {
+            val result = License.refresh(this)
+            handler.post { onDone?.invoke(result) }
+        }.start()
+    }
+
+    /** 승인되지 않은 기기임을 알리고, 기기 ID를 복사/재확인할 수 있게 한다. */
+    private fun showLicenseBlock() {
+        val theme = dialogTheme
+        val id = License.deviceId(this)
+        val idView = EditText(theme).apply {
+            setText(id)
+            setSelectAllOnFocus(true)
+            keyListener = null // 읽기 전용이지만 선택·복사는 가능
+        }
+        val box = LinearLayout(theme).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(TextView(theme).apply {
+                text = "이 기기는 아직 승인되지 않았습니다.\n아래 '기기 ID'를 관리자에게 보내 승인받은 뒤 '다시 확인'을 누르세요."
+            })
+            addView(idView)
+        }
+        overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("승인 필요")
+                .setView(box)
+                .setPositiveButton("ID 복사") { _, _ ->
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("deviceId", id))
+                    Toast.makeText(this, "기기 ID를 복사했습니다", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("다시 확인") { _, _ ->
+                    Toast.makeText(this, "확인 중…", Toast.LENGTH_SHORT).show()
+                    refreshLicense {
+                        Toast.makeText(
+                            this,
+                            if (License.isApproved(this)) "승인됨! ▶를 다시 누르세요" else "아직 승인되지 않았습니다",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+                .setNegativeButton("닫기", null)
+        ).show()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -233,6 +290,9 @@ class ClickService : AccessibilityService() {
     fun hidePanel() {
         stop()
         removeMarkers()
+        scheduleView?.let { v -> try { wm.removeView(v) } catch (_: Exception) {} }
+        scheduleView = null
+        scheduleParams = null
         panel?.let { wm.removeView(it) }
         panel = null
     }
@@ -241,6 +301,7 @@ class ClickService : AccessibilityService() {
     fun reload() {
         stop()
         config = Store.load(this)
+        removeDiag() // 설정 저장/새로고침 때 진단 상자를 없앤다 (다음 실행에서 진단 켜져 있으면 다시 뜸)
         if (panel != null) rebuildMarkers()
     }
 
@@ -269,6 +330,7 @@ class ClickService : AccessibilityService() {
         params: WindowManager.LayoutParams,
         onTap: () -> Unit = {},
         onDragEnd: () -> Unit = {},
+        onMove: () -> Unit = {},
     ) {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         var downX = 0f
@@ -291,6 +353,7 @@ class ClickService : AccessibilityService() {
                         params.x = startX + dx.toInt()
                         params.y = startY + dy.toInt()
                         wm.updateViewLayout(window, params)
+                        onMove()
                     }
                 }
                 MotionEvent.ACTION_UP -> if (dragging) onDragEnd() else onTap()
@@ -348,6 +411,21 @@ class ClickService : AccessibilityService() {
             gravity = Gravity.CENTER
             setTextColor(Color.LTGRAY)
         }
+        // 예약 세션 목록 표시 — 패널과 별개의 오버레이 창으로 띄워 패널 크기에 영향 주지 않는다.
+        val schedView = TextView(this).apply {
+            textSize = 10f
+            gravity = Gravity.START
+            setTextColor(Color.parseColor("#FFD54F"))
+            setLineSpacing(0f, 1f)
+            maxWidth = dp(190)
+            setPadding(dp(8), dp(6), dp(8), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6222222"))
+                cornerRadius = dp(10).toFloat()
+            }
+            visibility = View.GONE
+        }
+        scheduleView = schedView
         orientBtn = panelButton("⇄", "가로") { togglePanelOrientation() }
 
         foldBtn = panelButton("▲", "접기") { setMinimized(!minimized) }
@@ -358,7 +436,19 @@ class ClickService : AccessibilityService() {
             panelButton("－", "삭제") { removeLastPoint() }.apply {
                 setOnLongClickListener { undoDelete(); true }
             },
-            panelButton("🔢", "순서") { toggleResequence() }.also { seqBtn = it },
+            panelButton("👁", "숨기기") { toggleMarkersHidden() }.also { btn ->
+                eyeBtn = btn
+                // 실행 중에도 쓸 수 있게: 실행 중에는 누르는 순간 바로 토글하고 이벤트를 소비해
+                // '화면 터치 정지'로 새지 않게 한다 (정지 버튼과 같은 방식).
+                btn.setOnTouchListener { _, e ->
+                    if (running && e.actionMasked == MotionEvent.ACTION_DOWN) {
+                        toggleMarkersHidden()
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
             panelButton("🔁", "반복") { showRepeatDialog() },
             panelButton("⏰", "예약") { showScheduleDialog() },
             panelButton("💾", "매크로") { showMacroDialog() },
@@ -374,12 +464,21 @@ class ClickService : AccessibilityService() {
         expandedView.addView(infoText)
 
         panelParams = overlayParams(0, resources.displayMetrics.heightPixels / 4)
-        makeDraggable(handle, expandedView, panelParams)
+        // 패널을 끌면 예약 목록 오버레이도 같이 따라오게 한다
+        makeDraggable(handle, expandedView, panelParams, onMove = { positionScheduleView() })
         applyPanelOrientation()
         wm.addView(expandedView, panelParams)
         panel = expandedView
+        // 예약 목록은 패널과 독립된 창(터치 통과)으로 띄운다 → 패널 크기가 변하지 않는다
+        val schedP = overlayParams(0, 0).apply {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        scheduleParams = schedP
+        wm.addView(schedView, schedP)
         setMinimized(false)
         updateInfo()
+        // 패널이 실제로 배치된 뒤 예약 목록 위치를 한 번 더 맞춘다
+        expandedView.post { positionScheduleView() }
     }
 
     private fun togglePanelOrientation() {
@@ -392,6 +491,7 @@ class ClickService : AccessibilityService() {
             panelParams.x = panelParams.x.coerceIn(0, (dm.widthPixels - expandedView.width).coerceAtLeast(0))
             panelParams.y = panelParams.y.coerceIn(0, (dm.heightPixels - expandedView.height).coerceAtLeast(0))
             if (panel != null) wm.updateViewLayout(expandedView, panelParams)
+            positionScheduleView()
         }
     }
 
@@ -421,20 +521,91 @@ class ClickService : AccessibilityService() {
         orientBtn.text = if (horizontal) buttonText("⇅", "세로") else buttonText("⇄", "가로")
     }
 
-    /** 패널을 접거나 펼친다. 같은 버튼을 다시 누르면 반대로 동작. 실행 중이 아니면 마커도 함께 숨긴다. */
+    /** 패널을 접거나 펼친다. 같은 버튼을 다시 누르면 반대로 동작. 마커 표시는 접기와 무관하게 눈 버튼 상태를 따른다. */
     private fun setMinimized(value: Boolean) {
         minimized = value
         foldable.forEach { it.visibility = if (value) View.GONE else View.VISIBLE }
+        // 접어도 시작/정지와 숨기기/보이기 버튼은 그대로 보이게 둔다 (접은 채로도 시작·정지·숨기기 가능).
+        if (value) {
+            playBtn.visibility = View.VISIBLE
+            eyeBtn?.visibility = View.VISIBLE
+        }
         foldBtn.text = if (value) buttonText("▼", "펼치기") else buttonText("▲", "접기")
         applyMarkerVisibility()
     }
 
+    /** 눈 버튼: 마커(매크로 포인트)를 보이기/숨기기 토글. 실행 중에도 쓸 수 있다. */
+    private fun toggleMarkersHidden() {
+        markersHidden = !markersHidden
+        eyeBtn?.text = if (markersHidden) buttonText("🙈", "보이기") else buttonText("👁", "숨기기")
+        applyMarkerVisibility()
+    }
+
     private fun applyMarkerVisibility() {
-        val visible = !minimized || running
+        // 마커 표시는 접기와 무관하게 눈 버튼(보이기/숨기기) 상태만 따른다.
+        // (접어도 접기 전과 같은 상태가 유지된다.)
+        val visible = !markersHidden
         markers.forEach { it.view.visibility = if (visible) View.VISIBLE else View.GONE }
-        // 미리보기는 정지 상태에서 패널이 펼쳐져 있을 때만 보인다
-        val pv = !running && !minimized
+        // 미리보기는 정지 상태에서 패널이 펼쳐져 있고, 숨기지 않았을 때만 보인다
+        val pv = !running && !minimized && !markersHidden
         previewMarkers.forEach { it.visibility = if (pv) View.VISIBLE else View.GONE }
+        updateScheduleView()
+    }
+
+    /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 별도 오버레이로 보여준다. */
+    private fun updateScheduleView() {
+        val v = scheduleView ?: return
+        // 실행 중에는 config가 세션 매크로로 바뀌어 config.sessions가 비므로, 시작 때 고정한 목록을 쓴다.
+        val sessions = if (running && scheduleSessions.isNotEmpty()) scheduleSessions else config.sessions
+        if (markersHidden || sessions.isEmpty()) {
+            v.visibility = View.GONE
+            return
+        }
+        val sb = StringBuilder("⏰ 예약 세션")
+        val now = SystemClock.uptimeMillis()
+        sessions.forEachIndexed { i, s ->
+            val name = s.macro.ifEmpty { "현재" }
+            val cnt = if (s.repeats == 0) "무한" else "${s.repeats}회"
+            // 실행 중에는 '몇 초 뒤'(남은 시간)를, 정지 중에는 설정한 시각(▶ 기준)을 보여준다.
+            val timeStr = if (running && i < sessionFireAt.size) {
+                val rem = sessionFireAt[i] - now
+                when {
+                    i == sessionIdx -> "실행 중"
+                    rem > 0 -> "${formatSec(((rem + 999) / 1000).toInt())} 뒤"
+                    else -> "완료"
+                }
+            } else {
+                val h = s.startSec / 3600
+                val m = s.startSec / 60 % 60
+                val sec = s.startSec % 60
+                "${h}:${"%02d".format(m)}:${"%02d".format(sec)}"
+            }
+            sb.append("\n${i + 1}. [$timeStr] $name $cnt")
+        }
+        v.text = sb.toString()
+        v.visibility = View.VISIBLE
+        positionScheduleView()
+    }
+
+    /** 예약 목록 오버레이를 패널 옆(오른쪽, 넘치면 왼쪽)에 붙여 둔다. 패널 레이아웃에는 영향 없음. */
+    private fun positionScheduleView() {
+        val v = scheduleView ?: return
+        val p = scheduleParams ?: return
+        if (v.visibility != View.VISIBLE || panel == null) return
+        val dm = resources.displayMetrics
+        v.measure(
+            View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST),
+        )
+        val sw = v.measuredWidth
+        val sh = v.measuredHeight
+        val pw = panel?.width?.takeIf { it > 0 } ?: dp(60)
+        val gap = dp(6)
+        var x = panelParams.x + pw + gap
+        if (x + sw > dm.widthPixels) x = panelParams.x - sw - gap // 오른쪽이 넘치면 왼쪽
+        p.x = x.coerceIn(0, (dm.widthPixels - sw).coerceAtLeast(0))
+        p.y = panelParams.y.coerceIn(0, (dm.heightPixels - sh).coerceAtLeast(0))
+        wm.updateViewLayout(v, p)
     }
 
     /** 마커 색: 실행 중인 것은 초록, 예약 포인트는 파랑, 나머지는 빨강 */
@@ -681,7 +852,7 @@ class ClickService : AccessibilityService() {
         }
         val normalBox = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
-            addView(label("동작 후 대기 시간 (ms)"))
+            addView(label("동작 후 대기 시간 (ms, 최소 1)"))
             addView(delayInput)
             addView(label("연속 반복 횟수"))
             addView(tapsInput)
@@ -798,12 +969,12 @@ class ClickService : AccessibilityService() {
                 val durationSec = readDuration()
                 if (startSec == null || intervalSec == null || durationSec == null) {
                     Toast.makeText(this, "예약 시간은 0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
-                } else if (delay == null || delay < 0 || taps == null || taps < 1 ||
+                } else if (delay == null || delay < 1 || taps == null || taps < 1 ||
                     dist == null || dist < 10 || swipeMs == null || swipeMs < 50 ||
                     chance == null || chance !in 0..100
                 ) {
                     Toast.makeText(
-                        this, "대기 0 이상, 횟수 1 이상, 밀기 거리 10 이상, 밀기 시간 50 이상, 확률 0~100으로 입력하세요",
+                        this, "대기 1 이상, 횟수 1 이상, 밀기 거리 10 이상, 밀기 시간 50 이상, 확률 0~100으로 입력하세요",
                         Toast.LENGTH_LONG,
                     ).show()
                 } else if (groupSizeInput.text.toString().toIntOrNull().let { it == null || it < 1 } ||
@@ -886,6 +1057,9 @@ class ClickService : AccessibilityService() {
         config.points.forEachIndexed { i, p -> markers.add(createMarker(i, labels[i], p)) }
         addEndMacroPreview()
         applyMarkerVisibility()
+        // 실행 중(예약 세션 전환·종료 매크로·대기 중 유지 탭 등)에 마커를 새로 만들면
+        // 기본값이 '터치 가능'이라 주입된 탭을 마커가 가로챈다. 실행 중이면 터치 통과로 다시 고정한다.
+        if (running) setMarkersTouchable(false)
         updateInfo()
     }
 
@@ -1068,13 +1242,21 @@ class ClickService : AccessibilityService() {
 
         val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
         // 각 세션 행의 입력칸을 들고 있다가 저장할 때 읽는다
-        data class Row(val view: View, val h: EditText, val m: EditText, val s: EditText, val rep: EditText, val macro: () -> String)
+        data class Row(val view: View, val h: EditText, val m: EditText, val s: EditText, val rep: EditText, val inf: CheckBox, val macro: () -> String)
         val rows = mutableListOf<Row>()
         fun addRow(startSec: Int, repeats: Int, macroName: String) {
             val h = numberInput(startSec / 3600, 40)
             val m = numberInput(startSec / 60 % 60, 40)
             val s = numberInput(startSec % 60, 40)
-            val rep = numberInput(repeats, 44)
+            val rep = numberInput(if (repeats == 0) 1 else repeats, 44)
+            // 반복을 '무한'으로 (0회). 체크하면 숫자 칸은 쓰지 않는다. 마지막 세션이면 ■ 정지까지 계속 돈다.
+            val inf = CheckBox(theme).apply {
+                text = "무한"
+                isChecked = repeats == 0
+            }
+            fun syncInf() { rep.isEnabled = !inf.isChecked; rep.alpha = if (inf.isChecked) 0.4f else 1f }
+            inf.setOnCheckedChangeListener { _, _ -> syncInf() }
+            syncInf()
             var macroSel = macroName
             val macroBtn = android.widget.Button(theme)
             macroBtn.text = "매크로: " + macroSel.ifEmpty { "현재" }
@@ -1107,10 +1289,10 @@ class ClickService : AccessibilityService() {
                 addView(LinearLayout(theme).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    addView(rep); addView(small("회 반복   ")); addView(del)
+                    addView(rep); addView(small("회 반복 ")); addView(inf); addView(small("   ")); addView(del)
                 })
             }
-            rows.add(Row(row, h, m, s, rep) { macroSel })
+            rows.add(Row(row, h, m, s, rep, inf) { macroSel })
             rowsBox.addView(row)
         }
         config.sessions.forEach { addRow(it.startSec, it.repeats, it.macro) }
@@ -1167,11 +1349,13 @@ class ClickService : AccessibilityService() {
                         val hv = r.h.text.toString().ifBlank { "0" }.toIntOrNull()
                         val mv = r.m.text.toString().ifBlank { "0" }.toIntOrNull()
                         val sv = r.s.text.toString().ifBlank { "0" }.toIntOrNull()
-                        val rp = r.rep.text.toString().ifBlank { "1" }.toIntOrNull()
-                        if (hv == null || mv == null || sv == null || rp == null || hv < 0 || mv < 0 || sv < 0 || rp < 1) {
-                            Toast.makeText(this, "시간은 0 이상, 횟수는 1 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
+                        val infinite = r.inf.isChecked
+                        val rpField = r.rep.text.toString().ifBlank { "1" }.toIntOrNull()
+                        if (hv == null || mv == null || sv == null || rpField == null || hv < 0 || mv < 0 || sv < 0 || (!infinite && rpField < 1)) {
+                            Toast.makeText(this, "시간은 0 이상, 횟수는 1 이상으로 입력하세요 ('무한' 체크 시 끝까지)", Toast.LENGTH_SHORT).show()
                             return@setPositiveButton
                         }
+                        val rp = if (infinite) 0 else rpField
                         newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rp, r.macro()))
                     }
                     newSessions.sortBy { it.startSec }
@@ -1195,27 +1379,188 @@ class ClickService : AccessibilityService() {
         dialog.show()
     }
 
-    /** 저장된 매크로 목록: 누르면 불러오기, 길게 누르면 삭제, 아래 버튼으로 현재 상태 저장. */
+    /** 저장된 매크로 목록: ★로 즐겨찾기 등록(위로 정렬), 이름을 누르면 불러오기, 길게 누르면 삭제. */
     private fun showMacroDialog() {
         if (running) return
-        val names = Store.macroNames(this)
-        val labels = names.map { if (it == config.currentMacro) "✓ $it" else it }.toTypedArray()
-        val builder = AlertDialog.Builder(dialogTheme)
-            .setTitle(if (names.isEmpty()) "저장된 매크로 없음" else "매크로 불러오기 (길게 누르면 삭제)")
-            .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
-            .setNegativeButton("닫기", null)
-        if (names.isEmpty()) {
-            builder.setMessage("'현재 상태 저장'을 눌러 지금 포인트와 설정을 이름 붙여 저장하세요.")
-        } else {
-            builder.setItems(labels) { _, which -> loadMacro(names[which]) }
+        val theme = dialogTheme
+        val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
+        val dialog = overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("매크로 (★즐겨찾기 · 이름=불러오기 · 길게=삭제 · 📤=공유)")
+                .setView(ScrollView(theme).apply { addView(rowsBox) })
+                .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
+                .setNeutralButton("가져오기") { _, _ -> showImportMacroDialog() }
+                .setNegativeButton("닫기", null)
+        )
+
+        fun populate() {
+            rowsBox.removeAllViews()
+            val all = Store.macroNames(this)
+            val favs = Store.favoriteNames(this)
+            // 즐겨찾기를 위로, 그 안에서는 이름순(= macroNames가 이미 정렬됨)
+            val ordered = all.filter { it in favs } + all.filter { it !in favs }
+            if (ordered.isEmpty()) {
+                rowsBox.addView(TextView(theme).apply {
+                    text = "'현재 상태 저장'을 눌러 지금 포인트와 설정을 이름 붙여 저장하세요."
+                    setPadding(dp(8), dp(12), dp(8), dp(12))
+                })
+                return
+            }
+            for (name in ordered) {
+                val isFav = name in favs
+                val star = TextView(theme).apply {
+                    text = if (isFav) "★" else "☆"
+                    textSize = 22f
+                    setTextColor(if (isFav) Color.parseColor("#FFC107") else Color.GRAY)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(10), dp(14), dp(10))
+                    setOnClickListener {
+                        Store.setFavorite(this@ClickService, name, !isFav)
+                        populate()
+                    }
+                }
+                val label = TextView(theme).apply {
+                    text = if (name == config.currentMacro) "✓ $name" else name
+                    textSize = 17f
+                    setPadding(0, dp(12), dp(8), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener { dialog.dismiss(); loadMacro(name) }
+                    setOnLongClickListener { dialog.dismiss(); confirmDeleteMacro(name); true }
+                }
+                val shareBtn = TextView(theme).apply {
+                    text = "📤"
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setOnClickListener { exportMacro(name) }
+                }
+                rowsBox.addView(LinearLayout(theme).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(star)
+                    addView(label)
+                    addView(shareBtn)
+                })
+            }
         }
-        val dialog = overlayDialog(builder)
+
+        populate()
         dialog.show()
-        dialog.listView?.setOnItemLongClickListener { _, _, position, _ ->
-            dialog.dismiss()
-            confirmDeleteMacro(names[position])
-            true
+    }
+
+    /** 매크로를 공유 코드로 만들어 복사/공유한다. */
+    private fun exportMacro(name: String) {
+        val code = Store.exportMacroCode(this, name)
+        if (code == null) {
+            Toast.makeText(this, "'$name'을(를) 내보내지 못했습니다", Toast.LENGTH_SHORT).show()
+            return
         }
+        val theme = dialogTheme
+        val field = EditText(theme).apply {
+            setText(code)
+            setSelectAllOnFocus(true)
+            isSingleLine = false
+            textSize = 11f
+            setTextColor(Color.LTGRAY)
+        }
+        val box = LinearLayout(theme).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), 0)
+            addView(TextView(theme).apply {
+                text = "이 코드를 복사해 친구에게 보내세요. 받는 쪽은 매크로 창의 '가져오기'에 붙여넣으면 됩니다.\n"
+            })
+            addView(field)
+        }
+        overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("매크로 공유: $name")
+                .setView(ScrollView(theme).apply { addView(box) })
+                .setPositiveButton("복사") { _, _ ->
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("오토클리커 매크로", code))
+                    Toast.makeText(this, "코드를 복사했습니다", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("공유") { _, _ ->
+                    try {
+                        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, code)
+                        startActivity(Intent.createChooser(send, "매크로 공유").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "공유 앱을 열 수 없어요. '복사'를 쓰세요", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("닫기", null)
+        ).show()
+    }
+
+    /** 공유받은 매크로 코드를 붙여넣어 가져온다. */
+    private fun showImportMacroDialog() {
+        if (running) return
+        val theme = dialogTheme
+        val field = EditText(theme).apply {
+            hint = "여기에 매크로 코드를 붙여넣기"
+            isSingleLine = false
+            textSize = 12f
+        }
+        val box = LinearLayout(theme).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), 0)
+            addView(TextView(theme).apply { text = "친구에게 받은 매크로 코드를 붙여넣고 '불러오기'를 누르세요." })
+            addView(field)
+        }
+        val dialog = overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("매크로 가져오기")
+                .setView(ScrollView(theme).apply { addView(box) })
+                .setPositiveButton("불러오기") { _, _ ->
+                    val parsed = Store.parseMacroCode(field.text.toString())
+                    if (parsed == null) {
+                        Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
+                    } else {
+                        promptImportName(parsed)
+                    }
+                }
+                .setNegativeButton("취소", null)
+        )
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.show()
+        field.requestFocus()
+    }
+
+    /** 가져온 매크로를 저장할 이름을 물어본다 (겹치지 않는 이름을 미리 제안). */
+    private fun promptImportName(parsed: Store.ImportedMacro) {
+        val theme = dialogTheme
+        val input = EditText(theme).apply {
+            setSingleLine()
+            val base = parsed.name.ifBlank { "가져온 매크로" }
+            var candidate = base
+            var n = 2
+            val existing = Store.macroNames(this@ClickService)
+            while (candidate in existing) { candidate = "$base ($n)"; n++ }
+            setText(candidate)
+            setSelectAllOnFocus(true)
+        }
+        val boxView = FrameLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        val dialog = overlayDialog(
+            AlertDialog.Builder(theme)
+                .setTitle("이 이름으로 저장")
+                .setView(boxView)
+                .setPositiveButton("저장") { _, _ ->
+                    val name = input.text.toString().trim()
+                    if (name.isEmpty()) {
+                        Toast.makeText(this, "이름을 입력하세요", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Store.saveMacro(this, name, parsed.config)
+                        Toast.makeText(this, "'$name' 매크로를 가져왔습니다", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("취소", null)
+        )
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.show()
+        input.requestFocus()
     }
 
     private fun showSaveMacroDialog() {
@@ -1315,7 +1660,48 @@ class ClickService : AccessibilityService() {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
+    // 사라지지 않는 진단 상자 (동작 진단 표시가 켜졌을 때 화면 위에 계속 떠서 스크린샷으로 확인 가능)
+    private var diagView: TextView? = null
+    private val diagLines = ArrayDeque<String>()
+    private fun diag(msg: String) {
+        if (!config.swipeDebug) return
+        handler.post {
+            diagLines.addLast(msg)
+            while (diagLines.size > 14) diagLines.removeFirst()
+            val v = diagView ?: TextView(this).apply {
+                setBackgroundColor(0xDD000000.toInt())
+                setTextColor(0xFFFFFFFF.toInt())
+                textSize = 11f
+                setPadding(dp(8), dp(28), dp(8), dp(8))
+                val lp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT,
+                ).apply { gravity = Gravity.TOP }
+                runCatching { wm.addView(this, lp) }
+                diagView = this
+            }
+            v.text = "［진단］\n" + diagLines.joinToString("\n")
+        }
+    }
+    private fun removeDiag() {
+        diagView?.let { v -> runCatching { wm.removeView(v) } }
+        diagView = null
+        diagLines.clear()
+    }
+
     private fun start() {
+        // 승인되지 않은 기기는 실행을 막는다 (공유 대상만 사용)
+        if (!License.isApproved(this)) {
+            showLicenseBlock()
+            // 방금 승인됐을 수 있으니 한 번 더 확인
+            refreshLicense { if (License.isApproved(this)) Toast.makeText(this, "승인되었습니다. ▶를 다시 누르세요", Toast.LENGTH_LONG).show() }
+            return
+        }
         // 순서 정하기 모드가 켜진 채 실행하면, 지금까지 누른 순서를 먼저 적용하고 모드를 끈다
         if (resequencing) {
             resequencing = false
@@ -1364,6 +1750,7 @@ class ClickService : AccessibilityService() {
         handler.postDelayed({
             if (running && scheduleSessions.isNotEmpty()) {
                 advanceSession()
+                updateScheduleView() // 남은 시간 카운트다운을 매초 갱신
                 scheduleSessionTick()
             }
         }, 1000)
@@ -1402,7 +1789,8 @@ class ClickService : AccessibilityService() {
         applySessionMacro(scheduleSessions[target])
         activeRepeat = scheduleSessions[target].repeats
         val name = scheduleSessions[target].macro.ifEmpty { "현재 매크로" }
-        Toast.makeText(this, "${target + 1}번 세션 실행: $name", Toast.LENGTH_SHORT).show()
+        diag("세션${target + 1} 시작: $name")
+        Toast.makeText(this, "${target + 1}번 세션 실행: $name (${config.points.size}개 포인트, ${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})", Toast.LENGTH_LONG).show()
         beginRun()
     }
 
@@ -1521,9 +1909,14 @@ class ClickService : AccessibilityService() {
     private fun beginRun() {
         runEpoch++ // 이전 실행 루프(선점당한 매크로)의 남은 콜백을 무효화한다
         val epoch = runEpoch
+        diag("▶실행시작 e$runEpoch (${config.points.size}p rep=$activeRepeat)")
         handler.removeCallbacks(keepAliveRunnable)
         acquireWakeLock(bright = true)
         setScreenDimHint(false)
+        // 예약 세션·종료 매크로는 실행 직전에 rebuildMarkers()로 마커를 새로 만드는데,
+        // 새 마커는 기본적으로 '터치 가능'이라 주입된 탭이 마커에 가로채여 editPoint가 열리고
+        // 첫 포인트 뒤에 멈추던 문제가 있었다. 모든 실행 시작에서 마커를 터치 통과로 다시 고정한다.
+        setMarkersTouchable(false)
         index = 0
         tapRepeat = 0
         pointStartAt = 0L
@@ -1659,6 +2052,7 @@ class ClickService : AccessibilityService() {
     fun stop() {
         if (!running) return
         running = false
+        removeDiag() // 정지하면 진단 상자도 없앤다
         hideRunNotification()
         handler.removeCallbacksAndMessages(null)
         removeTouchCatchers()
@@ -1923,6 +2317,7 @@ class ClickService : AccessibilityService() {
             val stepGroup = if (timed) -1 else cycleGroups.getOrElse(index) { 0 }
             if (strokes > 0 && stepGroup != batchGroup) break
             if (strokes == 0) batchGroup = stepGroup
+            // (다른 위치 탭을 별개 제스처로 나누는 처리는 아래 breakAfter 로 통일)
             // 밀기(스크롤)는 앞의 터치와 섞이면 안 먹힐 수 있어, 단독 묶음으로 보낸다.
             // 또 바로 앞 동작 직후엔 화면이 안 정리돼 첫 밀기가 묻히므로, 밀기 앞에 여유를 둔다.
             if (point0.action != Action.TAP && strokes > 0) { swipeLead = SWIPE_LEAD_MS; break }
@@ -2061,13 +2456,16 @@ class ClickService : AccessibilityService() {
         // 진단: 어떤 포인트가 실제로 발사되는지 번호를 띄운다 (문제 포인트 찾기용)
         if (config.swipeDebug) {
             highlights.forEach { (at, i) ->
-                handler.postDelayed({ if (running) swipeToast("${i + 1}번 실행") }, at)
+                handler.postDelayed({ if (running) diag("탭 ${i + 1}번") }, at)
             }
         }
         val afterBatch = {
-            if (running && epoch == runEpoch) { // 선점당했으면(옛 세대) 아무것도 하지 않는다
+            if (!running) { /* 정지됨 */ }
+            else if (epoch != runEpoch) diag("묶음중단: 선점됨(e$epoch→e$runEpoch)")
+            else {
                 updateInfo()
                 if (finished) {
+                    diag("반복 완료 → 종료판정")
                     onRunDone("반복 완료")
                 } else {
                     dispatchBatch()
