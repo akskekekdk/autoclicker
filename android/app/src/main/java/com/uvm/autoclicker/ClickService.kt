@@ -306,7 +306,7 @@ class ClickService : AccessibilityService() {
         gravity = Gravity.CENTER
         setTextColor(Color.WHITE)
         setLineSpacing(0f, 0.9f)
-        layoutParams = LinearLayout.LayoutParams(dp(52), dp(50))
+        layoutParams = LinearLayout.LayoutParams(dp(46), dp(44))
         setOnClickListener { onClick() }
     }
 
@@ -323,7 +323,7 @@ class ClickService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = bg
-            setPadding(dp(2), dp(4), dp(2), dp(4))
+            setPadding(dp(1), dp(2), dp(1), dp(2))
         }
 
         val handle = TextView(this).apply {
@@ -398,20 +398,20 @@ class ClickService : AccessibilityService() {
     /** 패널을 세로(기본) 또는 가로로 배치한다. 가로일 때는 휴대폰 폭에 맞도록 버튼을 조금 좁힌다. */
     private fun applyPanelOrientation() {
         val horizontal = config.panelHorizontal
-        val btnW = dp(if (horizontal) 42 else 52)
-        val btnH = dp(50)
+        val btnW = dp(if (horizontal) 38 else 46)
+        val btnH = dp(44)
         expandedView.orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         expandedView.gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
         if (horizontal) {
-            expandedView.setPadding(dp(4), dp(2), dp(4), dp(2))
+            expandedView.setPadding(dp(2), dp(1), dp(2), dp(1))
         } else {
-            expandedView.setPadding(dp(2), dp(4), dp(2), dp(4))
+            expandedView.setPadding(dp(1), dp(2), dp(1), dp(2))
         }
         for (i in 0 until expandedView.childCount) {
             val child = expandedView.getChildAt(i)
             child.layoutParams = when (child) {
-                handleView -> if (horizontal) LinearLayout.LayoutParams(dp(24), btnH)
-                else LinearLayout.LayoutParams(btnW, dp(28))
+                handleView -> if (horizontal) LinearLayout.LayoutParams(dp(20), btnH)
+                else LinearLayout.LayoutParams(btnW, dp(22))
                 infoText -> if (horizontal) LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnH)
                 else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT)
                 else -> LinearLayout.LayoutParams(btnW, btnH)
