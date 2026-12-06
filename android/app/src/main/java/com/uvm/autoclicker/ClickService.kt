@@ -197,8 +197,12 @@ class ClickService : AccessibilityService() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         config = Store.load(this)
-        registerReceiver(stopReceiver, IntentFilter(ACTION_STOP),
-            if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0)
+        // 3인자 registerReceiver는 API 26+ 라서 Android 7에서는 NoSuchMethodError로 서비스가 죽는다
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP), Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP))
+        }
         // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
         registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
         showPanel()
