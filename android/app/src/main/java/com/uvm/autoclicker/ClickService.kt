@@ -1687,6 +1687,9 @@ class ClickService : AccessibilityService() {
                     if (name.isEmpty()) {
                         Toast.makeText(this, "이름을 입력하세요", Toast.LENGTH_SHORT).show()
                     } else {
+                        // 보낸 기기의 화면 크기 기준 좌표를 이 기기 화면에 맞게 변환한 뒤 저장한다
+                        // (saveMacro 가 해상도 기록을 이 기기 것으로 덮어쓰므로, 변환을 먼저 하지 않으면 상대 위치가 사라진다)
+                        Store.scaleToCurrent(this, parsed.config)
                         Store.saveMacro(this, name, parsed.config)
                         Toast.makeText(this, "'$name' 매크로를 가져왔습니다", Toast.LENGTH_SHORT).show()
                     }
