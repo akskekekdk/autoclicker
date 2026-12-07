@@ -1962,8 +1962,9 @@ class ClickService : AccessibilityService() {
             val v = markers[0].view
             val loc = IntArray(2)
             v.getLocationOnScreen(loc)
-            val cx = (loc[0] + v.width / 2).toFloat()
-            val cy = (loc[1] + v.height / 2).toFloat()
+            val dmK = resources.displayMetrics
+            val cx = (loc[0] + v.width / 2).toFloat().coerceIn(1f, (dmK.widthPixels - 1).toFloat())
+            val cy = (loc[1] + v.height / 2).toFloat().coerceIn(1f, (dmK.heightPixels - 1).toFloat())
             val path = Path().apply { moveTo(cx, cy) }
             val g = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, 30))
@@ -1997,7 +1998,15 @@ class ClickService : AccessibilityService() {
         // 실행 중에는 마커가 움직이지 않으므로 터치 좌표를 한 번만 계산한다 (상태바/노치 오프셋 보정)
         // 마커 뷰가 아직 배치되지 않았을 수 있으므로(종료 매크로처럼 방금 그린 경우) 저장된 좌표를 바로 쓴다.
         // 마커 중심 = 포인트 좌표(화면 좌표)이므로 그대로 터치 지점이 된다.
-        targets = config.points.map { floatArrayOf(it.x.toFloat(), it.y.toFloat()) }
+        // 화면 밖(음수·해상도 초과) 좌표가 있으면 GestureDescription이 'Path bounds must not be negative'로
+        // 예외를 던져 앱이 죽는다(안드로이드 7 등). 화면 안으로 제한해 둔다.
+        val dmT = resources.displayMetrics
+        targets = config.points.map {
+            floatArrayOf(
+                it.x.toFloat().coerceIn(1f, (dmT.widthPixels - 1).toFloat()),
+                it.y.toFloat().coerceIn(1f, (dmT.heightPixels - 1).toFloat())
+            )
+        }
         if (config.stopMode != StopMode.BUTTON_ONLY) addTouchCatchers()
         // 매크로 전체 실행 시간 제한: '시간 동안 반복'(초)이 있으면 그것을, 없으면 설정의 분 제한을 쓴다
         val limitSec = if (config.maxRunSeconds > 0) config.maxRunSeconds else config.maxRunMinutes * 60
