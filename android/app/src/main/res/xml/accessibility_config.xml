@@ -7,4 +7,5 @@
     android:accessibilityFlags="flagRequestFilterKeyEvents"
     android:canRetrieveWindowContent="false"
     android:description="@string/service_description"
+    android:settingsActivity="com.uvm.autoclicker.SettingsActivity"
     android:notificationTimeout="100" />
