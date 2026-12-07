@@ -24,6 +24,12 @@ import android.widget.Toast
 /** 설정 화면 (패널의 ⚙ 또는 접근성이 꺼져 있을 때): 권한 안내, 반복 설정, 포인트별 대기 시간 편집. UI는 코드로 구성. */
 class SettingsActivity : Activity() {
 
+    companion object {
+        /** 지금 화면에 떠 있는 설정창. 패널 ⚙ 버튼으로 토글해 닫기 위해 참조한다. (포그라운드일 때만 non-null) */
+        @Volatile
+        var instance: SettingsActivity? = null
+    }
+
     private lateinit var root: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var panelBtn: Button
@@ -86,6 +92,27 @@ class SettingsActivity : Activity() {
             setTextColor(Color.parseColor("#1A237E"))
             setPadding(dp(4), dp(4), 0, dp(12))
         })
+
+        // 지난 오류(있으면) — 진단용. 접근성 켤 때 죽었던 오류를 여기서 읽어 보낼 수 있다.
+        Store.lastCrash(this)?.let { crash ->
+            card("⚠ 지난 오류 (개발자에게 복사해 보내주세요)").apply {
+                addView(TextView(this@SettingsActivity).apply {
+                    text = crash
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#B71C1C"))
+                    setTextIsSelectable(true)
+                })
+                addView(button("오류 복사") {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("crash", crash))
+                    Toast.makeText(this@SettingsActivity, "오류를 복사했습니다", Toast.LENGTH_SHORT).show()
+                })
+                addView(button("오류 기록 지우기") {
+                    Store.clearCrash(this@SettingsActivity)
+                    Toast.makeText(this@SettingsActivity, "지웠습니다 (화면을 다시 열면 사라집니다)", Toast.LENGTH_SHORT).show()
+                })
+            }
+        }
 
         // 앱 업데이트
         card("앱 업데이트").apply {
@@ -306,6 +333,7 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        instance = this
         config = Store.load(this)
         repeatEdit.setText(config.repeat.toString())
         loopDelayEdit.setText(config.loopDelayMs.toString())
@@ -336,7 +364,13 @@ class SettingsActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        if (instance === this) instance = null
         save()
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
     }
 
     private fun renderStatus() {

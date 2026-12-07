@@ -56,6 +56,8 @@ class ClickService : AccessibilityService() {
         var instance: ClickService? = null
             private set
 
+        @Volatile private var crashRecorderInstalled = false
+
         private const val MARKER_DP = 48
         private const val NOTIF_CHANNEL = "autoclicker_run"
         private const val NOTIF_ID = 1001
@@ -196,17 +198,51 @@ class ClickService : AccessibilityService() {
     private val markerPx by lazy { dp(MARKER_DP) }
 
     // ------------------------------------------------------------ lifecycle
+    /** 어디서 죽든(비동기 포함) 스택트레이스를 저장해 설정 화면에서 읽을 수 있게 한다. 한 번만 설치. */
+    private fun installCrashRecorder() {
+        if (crashRecorderInstalled) return
+        crashRecorderInstalled = true
+        val appCtx = applicationContext
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                Store.recordCrash(appCtx, "비정상 종료\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw")
+            } catch (_: Throwable) {}
+            prev?.uncaughtException(thread, e)
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        config = Store.load(this)
-        registerReceiver(stopReceiver, IntentFilter(ACTION_STOP),
-            if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0)
-        // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
-        registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
-        showPanel()
-        refreshLicense() // 승인 목록을 조용히 갱신 (승인/차단 반영)
+        installCrashRecorder()
+        // 접근성 켤 때 어디서든 예외가 나면 서비스가 죽어 접근성이 자동으로 꺼진다.
+        // 오류를 기록해 설정 화면에서 읽을 수 있게 하고, 서비스는 살려 둔다(진단용).
+        try {
+            instance = this
+            wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            config = Store.load(this)
+            // registerReceiver(수신기, 필터, 플래그) 3-인자 형태는 API 26부터라 안드로이드 7에서 쓰면
+            // NoSuchMethodError로 접근성 켜는 순간 앱이 죽는다. 33 미만에선 2-인자 형태를 쓴다.
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(stopReceiver, IntentFilter(ACTION_STOP), Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(stopReceiver, IntentFilter(ACTION_STOP))
+            }
+            // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
+            registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
+            showPanel()
+            refreshLicense() // 승인 목록을 조용히 갱신 (승인/차단 반영)
+        } catch (e: Throwable) {
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                Store.recordCrash(this, "접근성 시작(onServiceConnected) 오류\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw")
+                Toast.makeText(this, "시작 오류: ${e.javaClass.simpleName}: ${e.message} (설정 화면에 기록됨)", Toast.LENGTH_LONG).show()
+            } catch (_: Throwable) {}
+        }
     }
 
     /** 승인 목록을 백그라운드로 확인해 캐시를 갱신한다. */
@@ -388,7 +424,7 @@ class ClickService : AccessibilityService() {
         gravity = Gravity.CENTER
         setTextColor(Color.WHITE)
         setLineSpacing(0f, 0.9f)
-        layoutParams = LinearLayout.LayoutParams(dp(52), dp(50))
+        layoutParams = LinearLayout.LayoutParams(dp(46), dp(44))
         setOnClickListener { onClick() }
     }
 
@@ -405,7 +441,7 @@ class ClickService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = bg
-            setPadding(dp(2), dp(4), dp(2), dp(4))
+            setPadding(dp(1), dp(2), dp(1), dp(2))
         }
 
         val handle = TextView(this).apply {
@@ -517,20 +553,20 @@ class ClickService : AccessibilityService() {
     /** 패널을 세로(기본) 또는 가로로 배치한다. 가로일 때는 휴대폰 폭에 맞도록 버튼을 조금 좁힌다. */
     private fun applyPanelOrientation() {
         val horizontal = config.panelHorizontal
-        val btnW = dp(if (horizontal) 42 else 52)
-        val btnH = dp(50)
+        val btnW = dp(if (horizontal) 38 else 46)
+        val btnH = dp(44)
         expandedView.orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         expandedView.gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
         if (horizontal) {
-            expandedView.setPadding(dp(4), dp(2), dp(4), dp(2))
+            expandedView.setPadding(dp(2), dp(1), dp(2), dp(1))
         } else {
-            expandedView.setPadding(dp(2), dp(4), dp(2), dp(4))
+            expandedView.setPadding(dp(1), dp(2), dp(1), dp(2))
         }
         for (i in 0 until expandedView.childCount) {
             val child = expandedView.getChildAt(i)
             child.layoutParams = when (child) {
-                handleView -> if (horizontal) LinearLayout.LayoutParams(dp(24), btnH)
-                else LinearLayout.LayoutParams(btnW, dp(28))
+                handleView -> if (horizontal) LinearLayout.LayoutParams(dp(20), btnH)
+                else LinearLayout.LayoutParams(btnW, dp(22))
                 infoText -> if (horizontal) LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnH)
                 else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT)
                 else -> LinearLayout.LayoutParams(btnW, btnH)
@@ -799,6 +835,7 @@ class ClickService : AccessibilityService() {
         val chanceInput = numberInput(point.chance)
         val randomInput = numberInput(point.randomPercent)
         val repeatSecInput = numberInput(point.repeatSec)
+        val tapDurInput = numberInput(point.tapDurationMs)
         val groupSizeInput = numberInput(point.groupSize)
         val groupRepeatInput = numberInput(point.groupRepeat)
         // 시/분/초 입력 한 줄
@@ -881,6 +918,8 @@ class ClickService : AccessibilityService() {
             addView(chanceInput)
             addView(label("랜덤 딜레이 ±% (0 = 끔. 예: 30이면 대기 100ms가 70~130ms로 매번 달라짐)"))
             addView(randomInput)
+            addView(label("누르는 시간 (ms, 0 = 전체 설정값 사용. 이 포인트만 따로 지정)"))
+            addView(tapDurInput)
         }
         val groupBox = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
@@ -1009,6 +1048,7 @@ class ClickService : AccessibilityService() {
                     point.chance = chance
                     point.randomPercent = (randomInput.text.toString().toIntOrNull() ?: 0).coerceIn(0, 100)
                     point.repeatSec = (repeatSecInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
+                    point.tapDurationMs = (tapDurInput.text.toString().toLongOrNull() ?: 0L).coerceIn(0, 2000)
                     point.ending = endingCheck.isChecked
                     point.scheduled = scheduledCheck.isChecked
                     point.startSec = startSec
@@ -1317,22 +1357,6 @@ class ClickService : AccessibilityService() {
         config.sessions.forEach { addRow(it.startSec, it.repeats, it.macro) }
 
         val keepAlive = numberInput(config.keepAliveSec, 56)
-        // 종료 매크로 선택
-        var endMacroSel = config.endMacro
-        val endMacroBtn = android.widget.Button(theme)
-        endMacroBtn.text = "종료 매크로: " + (endMacroSel.ifEmpty { "없음" })
-        endMacroBtn.setOnClickListener {
-            val names = Store.macroNames(this@ClickService)
-            val items = (listOf("없음") + names).toTypedArray()
-            overlayDialog(
-                AlertDialog.Builder(theme)
-                    .setTitle("전체 반복 뒤 마지막에 실행할 매크로")
-                    .setItems(items) { _, which ->
-                        endMacroSel = if (which == 0) "" else items[which]
-                        endMacroBtn.text = "종료 매크로: " + (endMacroSel.ifEmpty { "없음" })
-                    }
-            ).show()
-        }
         val addBtn = TextView(theme).apply {
             text = "＋ 세션 추가"
             setPadding(0, dp(8), 0, dp(8))
@@ -1341,14 +1365,7 @@ class ClickService : AccessibilityService() {
         val box = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), 0)
-            addView(TextView(theme).apply {
-                text = "■ 종료 매크로 (전체 반복이 끝난 뒤, 그 매크로에 저장된 반복 횟수만큼 실행 · 검정 원)"
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setPadding(0, dp(4), 0, dp(4))
-            })
-            addView(endMacroBtn)
-            addView(small("눌러서 '없음' 또는 미리 저장해 둔 매크로를 고릅니다. 💾 '현재 상태 저장'을 누르면 매크로에 함께 저장됩니다.\n"))
-            addView(small("\n예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간에 실행합니다. 다음 세션 시간이 되면 앞 매크로가 실행 중이어도 끊고 그 매크로로 바꿉니다(선점). '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
+            addView(small("예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간에 실행합니다. 다음 세션 시간이 되면 앞 매크로가 실행 중이어도 끊고 그 매크로로 바꿉니다(선점). '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
             addView(rowsBox)
             addView(addBtn)
             addView(small("대기 중 유지 탭 간격 (초, 0=끔). 대기 동안 1번 포인트를 눌러 게임이 끊기는 것을 막습니다. (모든 매크로 공통)"))
@@ -1383,7 +1400,7 @@ class ClickService : AccessibilityService() {
                         Toast.makeText(this, "유지 탭 간격은 0 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
                         return@setPositiveButton
                     }
-                    config.endMacro = endMacroSel
+                    config.endMacro = "" // 종료 매크로 기능 제거: 예약 저장 시 항상 비운다
                     config.sessions = newSessions
                     config.keepAliveSec = ka
                     Store.save(this, config)
@@ -1675,6 +1692,12 @@ class ClickService : AccessibilityService() {
     }
 
     private fun openSettings() {
+        // 설정창이 이미 떠 있으면 다시 닫아 원래 화면으로 돌아간다 (⚙ 버튼 토글).
+        val open = SettingsActivity.instance
+        if (open != null) {
+            open.finish()
+            return
+        }
         stop()
         startActivity(Intent(this, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
@@ -1834,8 +1857,8 @@ class ClickService : AccessibilityService() {
         applySessionMacro(scheduleSessions[target])
         activeRepeat = scheduleSessions[target].repeats
         val name = scheduleSessions[target].macro.ifEmpty { "현재 매크로" }
-        diag("세션${target + 1} 시작: $name")
-        Toast.makeText(this, "${target + 1}번 세션 실행: $name (${config.points.size}개 포인트, ${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})", Toast.LENGTH_LONG).show()
+        // 세션 시작 알림은 진단(동작 진단)일 때만. 평소엔 아무 창도 띄우지 않는다(속도/방해 최소화).
+        diag("세션${target + 1} 시작: $name (${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
         beginRun()
     }
 
@@ -2372,9 +2395,12 @@ class ClickService : AccessibilityService() {
             val path = Path().apply { moveTo(p[0], p[1]) }
             var destX = p[0]
             var destY = p[1]
+            // 포인트가 자기 '누르는 시간'을 지정했으면(>0) 그 값을 쓴다(최고 속도 모드여도 존중).
+            // 지정하지 않았으면(0) 전체 설정값(tapMs)을 따른다.
+            val pointTapMs = if (point.tapDurationMs > 0) point.tapDurationMs else tapMs
             val duration = when (point.action) {
-                Action.TAP -> tapMs
-                Action.BACK -> tapMs // 뒤로가기는 제스처가 아니므로 짧게 잡는다
+                Action.TAP -> pointTapMs
+                Action.BACK -> pointTapMs // 뒤로가기는 제스처가 아니므로 짧게 잡는다
                 else -> {
                     // 밀기: 시작점에서 정한 방향으로 이동 (화면 밖으로 나가지 않게 제한)
                     val d = dp(point.swipeDp).toFloat()
