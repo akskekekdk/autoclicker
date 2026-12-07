@@ -197,8 +197,19 @@ object Store {
     fun scaleToCurrent(ctx: Context, cfg: Config) {
         // 예전 방식으로 기록된 매크로(screenReal=false)는 예전 기준(앱 영역 크기)으로 비교해 같은 기기에서 어긋나지 않게 한다
         val (cw, ch) = if (cfg.screenReal) curScreen(ctx) else legacyScreen(ctx)
+        val sw = cfg.screenW
+        val sh = cfg.screenH
+        lastScaleInfo = when {
+            sw <= 0 || sh <= 0 -> "보낸 화면 정보 없음 → 변환 안 됨"
+            sw == cw && sh == ch -> "화면 ${cw}x${ch} 동일 → 변환 없음"
+            else -> "화면 ${sw}x${sh} → ${cw}x${ch} 로 변환"
+        } + if (cfg.screenReal) "" else " (옛 기록)"
         scalePoints(cfg, cw, ch)
     }
+
+    /** 가장 최근 변환 결과 설명 (진단 표시용) */
+    @Volatile var lastScaleInfo = ""
+
 
     /** (순수 계산) cfg 포인트를 cfg.screenW/H 기준 비율로 cw x ch 화면에 맞춘다. 해상도 모르면(0) 그대로 둔다. */
     internal fun scalePoints(cfg: Config, cw: Int, ch: Int) {

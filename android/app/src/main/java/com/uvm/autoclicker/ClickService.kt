@@ -1691,7 +1691,7 @@ class ClickService : AccessibilityService() {
                         // (saveMacro 가 해상도 기록을 이 기기 것으로 덮어쓰므로, 변환을 먼저 하지 않으면 상대 위치가 사라진다)
                         Store.scaleToCurrent(this, parsed.config)
                         Store.saveMacro(this, name, parsed.config)
-                        Toast.makeText(this, "'$name' 매크로를 가져왔습니다", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "'$name' 매크로를 가져왔습니다\n" + Store.lastScaleInfo, Toast.LENGTH_LONG).show()
                     }
                 }
                 .setNegativeButton("취소", null)
@@ -1750,7 +1750,8 @@ class ClickService : AccessibilityService() {
         val moved = Store.lastClampedCount
         Toast.makeText(
             this,
-            if (moved > 0) "'$name' 불러왔습니다 (화면 밖 포인트 ${moved}개를 안으로 옮김)" else "'$name' 불러왔습니다",
+            (if (moved > 0) "'$name' 불러왔습니다 (화면 밖 포인트 ${moved}개를 안으로 옮김)" else "'$name' 불러왔습니다") +
+                "\n" + Store.lastScaleInfo,
             Toast.LENGTH_SHORT
         ).show()
     }
