@@ -17,6 +17,8 @@ class MainActivity : Activity() {
         val service = ClickService.instance
         if (service != null) {
             service.showPanel()
+        } else if (AutoEnable.tryEnable(this)) {
+            // 접근성 서비스가 곧 연결되면서 패널이 자동으로 열린다
         } else {
             startActivity(Intent(this, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
