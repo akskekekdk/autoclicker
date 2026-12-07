@@ -692,8 +692,38 @@ class SettingsActivity : Activity() {
                     importMacroText(input)
                 }
             }
+            .setNeutralButton("서버 목록") { _, _ -> showServerMacroList() }
             .setNegativeButton("취소", null)
             .show()
+    }
+
+    /** 저장소에 올라온 매크로 목록을 보여주고, 고르면 바로 가져온다. */
+    private fun showServerMacroList() {
+        Toast.makeText(this, "목록 불러오는 중…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val list = MacroShare.list()
+            runOnUiThread {
+                if (list == null) {
+                    Toast.makeText(this, "목록을 불러오지 못했습니다 (인터넷 확인)", Toast.LENGTH_LONG).show()
+                } else if (list.isEmpty()) {
+                    Toast.makeText(this, "올라온 매크로가 없습니다", Toast.LENGTH_LONG).show()
+                } else {
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("서버 매크로 (눌러서 가져오기)")
+                        .setItems(list.map { it.label }.toTypedArray()) { _, which ->
+                            Thread {
+                                val code = MacroShare.fetchFile(list[which].file)
+                                runOnUiThread {
+                                    if (code == null) Toast.makeText(this, "받지 못했습니다", Toast.LENGTH_LONG).show()
+                                    else importMacroText(code)
+                                }
+                            }.start()
+                        }
+                        .setNegativeButton("닫기", null)
+                        .show()
+                }
+            }
+        }.start()
     }
 
     private fun importMacroText(txt: String) {
