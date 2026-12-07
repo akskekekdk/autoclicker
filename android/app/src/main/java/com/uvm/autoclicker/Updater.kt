@@ -148,6 +148,24 @@ object Updater {
     fun openReleasePage(activity: Activity) {
         activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_URL)))
     }
+
+    /**
+     * 최신 버전(번호가 가장 높은 릴리스)의 APK를 브라우저로 바로 내려받게 연다.
+     * 확인에 실패하면 릴리스 목록 페이지를 연다. 결과는 메인 스레드에서 처리된다.
+     */
+    fun openLatestApkInBrowser(activity: Activity) {
+        Thread {
+            val url = try { fetchLatest()?.apkUrl } catch (_: Exception) { null }
+            activity.runOnUiThread {
+                val target = url ?: "https://github.com/$REPO/releases"
+                try {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                } catch (_: Exception) {
+                    android.widget.Toast.makeText(activity, "브라우저를 열 수 없습니다", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
 }
 
 /** 내려받은 업데이트 APK 하나를 설치 프로그램에 읽기 전용으로 넘겨주는 최소 ContentProvider. */

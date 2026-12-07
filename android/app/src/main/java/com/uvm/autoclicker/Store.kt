@@ -197,6 +197,11 @@ object Store {
     fun scaleToCurrent(ctx: Context, cfg: Config) {
         // 예전 방식으로 기록된 매크로(screenReal=false)는 예전 기준(앱 영역 크기)으로 비교해 같은 기기에서 어긋나지 않게 한다
         val (cw, ch) = if (cfg.screenReal) curScreen(ctx) else legacyScreen(ctx)
+        scalePoints(cfg, cw, ch)
+    }
+
+    /** (순수 계산) cfg 포인트를 cfg.screenW/H 기준 비율로 cw x ch 화면에 맞춘다. 해상도 모르면(0) 그대로 둔다. */
+    internal fun scalePoints(cfg: Config, cw: Int, ch: Int) {
         val sw = cfg.screenW
         val sh = cfg.screenH
         if (sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0 || (sw == cw && sh == ch)) return
@@ -219,6 +224,11 @@ object Store {
      */
     fun clampToScreen(ctx: Context, cfg: Config): Int {
         val (cw, ch) = curScreen(ctx)
+        return clampPoints(cfg, cw, ch)
+    }
+
+    /** (순수 계산) 범위 밖 포인트를 cw x ch 화면의 가장자리 띠 안으로 옮기고 옮긴 개수를 돌려준다. */
+    internal fun clampPoints(cfg: Config, cw: Int, ch: Int): Int {
         if (cw <= 0 || ch <= 0) return 0
         val xs = fitAxis(cfg.points.map { it.x }, cw)
         val ys = fitAxis(cfg.points.map { it.y }, ch)
@@ -230,7 +240,7 @@ object Store {
     }
 
     /** 한 축(0 until size)의 좌표들에서 범위 밖 값만 가장자리 띠 안으로 비례해 옮긴다. */
-    private fun fitAxis(v: List<Int>, size: Int): List<Int> {
+    internal fun fitAxis(v: List<Int>, size: Int): List<Int> {
         val band = (size / 10).coerceAtLeast(1)
         val maxV = v.maxOrNull() ?: return v
         val minV = v.minOrNull() ?: return v

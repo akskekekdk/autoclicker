@@ -120,7 +120,7 @@ class SettingsActivity : Activity() {
             addView(updateText)
             updateBtn = button("업데이트 확인") { onUpdateClicked() }
             addView(updateBtn)
-            addView(button("브라우저로 받기") { Updater.openReleasePage(this@SettingsActivity) })
+            addView(button("브라우저로 받기 (최신 APK 바로 다운로드)") { Updater.openLatestApkInBrowser(this@SettingsActivity) })
         }
 
         // 앱 승인 (공유 대상만 사용)
