@@ -1525,7 +1525,7 @@ class ClickService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), 0)
             addView(TextView(theme).apply {
-                text = "이 코드를 복사해 보내세요. 받는 쪽은 매크로 창의 '가져오기'에 붙여넣으면 됩니다.\n"
+                text = "'번호 받기'를 누르면 6자리 번호가 나옵니다. 받는 쪽은 '가져오기'에 그 번호만 넣으면 됩니다.\n(코드를 직접 복사해 보내도 됩니다.)\n"
             })
             addView(field)
         }
@@ -1538,16 +1538,40 @@ class ClickService : AccessibilityService() {
                     cm.setPrimaryClip(ClipData.newPlainText("오토클리커 매크로", code))
                     Toast.makeText(this, "코드를 복사했습니다", Toast.LENGTH_SHORT).show()
                 }
-                .setNeutralButton("공유") { _, _ ->
-                    try {
-                        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, code)
-                        startActivity(Intent.createChooser(send, "매크로 공유").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (e: Exception) {
-                        Toast.makeText(this, "공유 앱을 열 수 없어요. '복사'를 쓰세요", Toast.LENGTH_SHORT).show()
-                    }
-                }
+                .setNeutralButton("번호 받기") { _, _ -> uploadForNumber(code) }
                 .setNegativeButton("닫기", null)
         ).show()
+    }
+
+    /** 매크로 코드를 서버에 올려 6자리 번호를 받아 보여준다. */
+    private fun uploadForNumber(code: String) {
+        if (!MacroShare.serverReady) {
+            Toast.makeText(this, "번호 서버가 아직 설정되지 않았습니다", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "번호 받는 중…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val n = MacroShare.upload(code)
+            handler.post {
+                if (n == null) {
+                    Toast.makeText(this, "번호를 받지 못했습니다 (인터넷 확인)", Toast.LENGTH_LONG).show()
+                } else {
+                    val theme = dialogTheme
+                    overlayDialog(
+                        AlertDialog.Builder(theme)
+                            .setTitle("공유 번호")
+                            .setView(TextView(theme).apply {
+                                text = n
+                                textSize = 40f
+                                gravity = Gravity.CENTER
+                                setPadding(dp(20), dp(16), dp(20), dp(8))
+                            })
+                            .setMessage("받는 기기의 '가져오기'에 이 번호를 입력하세요. (7일간 유효)")
+                            .setPositiveButton("닫기", null)
+                    ).show()
+                }
+            }
+        }.start()
     }
 
     /** 공유받은 매크로 코드를 붙여넣어 가져온다. */

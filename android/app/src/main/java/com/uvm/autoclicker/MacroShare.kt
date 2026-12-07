@@ -15,6 +15,11 @@ object MacroShare {
     private const val RAW = "https://raw.githubusercontent.com/$REPO/refs/heads/$BRANCH/macros/"
     private const val LIST = "https://api.github.com/repos/$REPO/contents/macros?ref=$BRANCH"
 
+    /** 번호 서버(Cloudflare Worker) 주소. 비어 있으면 서버 기능은 꺼져 있다. (tools/cloudflare-worker/README.md) */
+    const val SERVER_URL = ""
+
+    val serverReady get() = SERVER_URL.isNotBlank()
+
     private val NUMBER = Regex("\\d{6}")
 
     /** file = 저장소 파일명, label = 목록에 보여줄 이름 */
@@ -61,10 +66,35 @@ object MacroShare {
     fun fetchFile(file: String): String? =
         get("$RAW$file?t=${System.currentTimeMillis()}")?.trim()?.ifEmpty { null }
 
-    /** 백그라운드 스레드에서 호출. 6자리 번호로 받기 (이름이 붙은 파일도 찾는다). */
+    /** 백그라운드 스레드에서 호출. 매크로 코드를 서버에 올리고 6자리 번호를 받는다. 실패하면 null. */
+    fun upload(code: String): String? {
+        if (!serverReady) return null
+        return try {
+            val conn = URL(SERVER_URL.trimEnd('/') + "/").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 15_000
+            conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            try {
+                conn.outputStream.use { it.write(code.toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode != 200) null
+                else conn.inputStream.bufferedReader().use { it.readText() }.trim().takeIf { isNumber(it) }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 백그라운드 스레드에서 호출. 6자리 번호로 받기: 번호 서버 → 저장소(macros/) 순서로 찾는다. */
     fun fetch(number: String): String? {
         if (!isNumber(number)) return null
         val n = number.trim()
+        if (serverReady) {
+            get(SERVER_URL.trimEnd('/') + "/" + n)?.trim()?.ifEmpty { null }?.let { return it }
+        }
         val entry = list()?.firstOrNull { it.file.startsWith("${n}_") || it.file == "$n.txt" }
         return fetchFile(entry?.file ?: "$n.txt")
     }
