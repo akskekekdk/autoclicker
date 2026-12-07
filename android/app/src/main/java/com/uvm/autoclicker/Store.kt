@@ -1,6 +1,8 @@
 package com.uvm.autoclicker
 
 import android.content.Context
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -121,6 +123,8 @@ data class Config(
      * true=위치마다 제스처를 나눠 보냄(느리지만 안전) → 첫 탭의 화면 전환으로 뒤 탭이 취소되는 게임에서 사용.
      */
     var splitDistinctTaps: Boolean = false,
+    /** screenW/H 가 '실제 화면 전체 크기'(내비게이션 바 포함)로 기록됐는지. false = 예전 방식(앱 영역 크기)으로 기록된 값 */
+    var screenReal: Boolean = false,
 )
 
 object Store {
@@ -158,19 +162,41 @@ object Store {
     fun save(ctx: Context, cfg: Config) {
         // 현재 화면 해상도를 기록해 둔다 (다른 해상도 기기로 옮길 때 변환 기준)
         val (w, h) = curScreen(ctx)
-        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h }
+        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h; cfg.screenReal = true }
         prefs(ctx).edit().putString(KEY, toJson(cfg).toString()).apply()
     }
 
     /** 현재 화면 픽셀 크기 (포인트 좌표가 사는 공간의 근사값). */
-    private fun curScreen(ctx: Context): Pair<Int, Int> {
+    private fun legacyScreen(ctx: Context): Pair<Int, Int> {
         val dm = ctx.resources.displayMetrics
         return dm.widthPixels to dm.heightPixels
     }
 
+    /**
+     * 실제 화면 전체 크기(내비게이션 바·노치 포함, 현재 회전 반영). 포인트 좌표와 터치는 이 좌표계를 쓴다.
+     * 앱 영역 크기(legacyScreen)는 3버튼/제스처 내비게이션에 따라 높이가 달라져 비율이 어긋나므로 이것을 기준으로 한다.
+     */
+    private fun curScreen(ctx: Context): Pair<Int, Int> {
+        return try {
+            val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val b = wm.maximumWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(dm)
+                dm.widthPixels to dm.heightPixels
+            }
+        } catch (_: Throwable) {
+            legacyScreen(ctx)
+        }
+    }
+
     /** cfg의 포인트 좌표를 cfg.screenW/H(만든 해상도)에서 현재 화면으로 비율 변환한다. */
     fun scaleToCurrent(ctx: Context, cfg: Config) {
-        val (cw, ch) = curScreen(ctx)
+        // 예전 방식으로 기록된 매크로(screenReal=false)는 예전 기준(앱 영역 크기)으로 비교해 같은 기기에서 어긋나지 않게 한다
+        val (cw, ch) = if (cfg.screenReal) curScreen(ctx) else legacyScreen(ctx)
         val sw = cfg.screenW
         val sh = cfg.screenH
         if (sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0 || (sw == cw && sh == ch)) return
@@ -240,7 +266,7 @@ object Store {
 
     fun saveMacro(ctx: Context, name: String, cfg: Config) {
         val (w, h) = curScreen(ctx)
-        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h } // 만든 해상도 기록
+        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h; cfg.screenReal = true } // 만든 해상도 기록
         val all = macros(ctx).put(name, toJson(cfg))
         prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
     }
@@ -377,6 +403,7 @@ object Store {
         // 다른 해상도에서 만든 매크로면 포인트 좌표를 현재 화면에 맞게 변환
         m.screenW = o.optInt("screenW", 0)
         m.screenH = o.optInt("screenH", 0)
+        m.screenReal = o.optBoolean("screenReal", false)
         scaleToCurrent(ctx, m)
         // 화면 밖으로 나간 포인트는 불러올 때 자동으로 화면 안으로 끌어온다 (저장된 매크로 자체는 그대로)
         lastClampedCount = clampToScreen(ctx, m)
@@ -392,6 +419,7 @@ object Store {
         cfg.sessions = m.sessions.map { it.copy() }.toMutableList()
         cfg.screenW = m.screenW
         cfg.screenH = m.screenH
+        cfg.screenReal = m.screenReal
         // keepAliveSec(유지 탭 간격)은 앱 전체 설정이라 매크로를 불러와도 그대로 둔다
         cfg.currentMacro = name
         return true
@@ -457,6 +485,7 @@ object Store {
             o.optInt("screenW", 0),
             o.optInt("screenH", 0),
             o.optBoolean("splitDistinctTaps", false),
+            screenReal = o.optBoolean("screenReal", false),
         )
     }
 
@@ -500,5 +529,6 @@ object Store {
             .put("screenW", cfg.screenW)
             .put("screenH", cfg.screenH)
             .put("splitDistinctTaps", cfg.splitDistinctTaps)
+            .put("screenReal", cfg.screenReal)
     }
 }
