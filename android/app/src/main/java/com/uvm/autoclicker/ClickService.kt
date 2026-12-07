@@ -1551,10 +1551,10 @@ class ClickService : AccessibilityService() {
         }
         Toast.makeText(this, "번호 받는 중…", Toast.LENGTH_SHORT).show()
         Thread {
-            val n = MacroShare.upload(code)
+            val n = MacroShare.upload(this, code)
             handler.post {
                 if (n == null) {
-                    Toast.makeText(this, "번호를 받지 못했습니다 (인터넷 확인)", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, (if (MacroShare.lastStatus == 403) "이 기기는 번호 서버를 쓸 수 없습니다 (승인된 기기만 가능)" else "번호를 받지 못했습니다 (인터넷 확인)"), Toast.LENGTH_LONG).show()
                 } else {
                     val theme = dialogTheme
                     overlayDialog(
@@ -1598,9 +1598,9 @@ class ClickService : AccessibilityService() {
                     if (MacroShare.isNumber(input)) {
                         Toast.makeText(this, "번호로 불러오는 중…", Toast.LENGTH_SHORT).show()
                         Thread {
-                            val code = MacroShare.fetch(input)
+                            val code = MacroShare.fetch(this, input)
                             handler.post {
-                                if (code == null) Toast.makeText(this, "그 번호의 매크로를 찾지 못했습니다 (번호·인터넷 확인)", Toast.LENGTH_LONG).show()
+                                if (code == null) Toast.makeText(this, (if (MacroShare.lastStatus == 403) "이 기기는 번호 서버를 쓸 수 없습니다 (승인된 기기만 가능)" else "그 번호의 매크로를 찾지 못했습니다 (번호·인터넷 확인)"), Toast.LENGTH_LONG).show()
                                 else importMacroText(code)
                             }
                         }.start()

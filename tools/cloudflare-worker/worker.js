@@ -2,13 +2,23 @@
 //  POST /        본문 = 매크로 코드(텍스트)  → 6자리 번호(텍스트) 응답. 7일 뒤 자동 삭제.
 //  GET  /<번호>  → 저장된 매크로 코드(텍스트), 없거나 만료되면 404.
 // KV 네임스페이스를 변수 이름 MACROS 로 연결해야 한다 (README 참고).
+// 번호 서버를 쓸 수 있는 기기 ID (앱 설정의 기기 ID). 추가/삭제하려면 여기를 고치고 다시 Deploy.
+const ALLOWED = new Set([
+  "fe9a48b2bf8e95c9",
+  "274c26728bb3f437",
+  "afaae1595ec32345",
+]);
 const TTL_SEC = 7 * 24 * 3600;
 const MAX_BYTES = 512 * 1024;
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const headers = { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" };
+    const headers = { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*", "access-control-allow-headers": "X-Device-Id" };
+
+    // 승인된 기기만 사용 (앱이 X-Device-Id 헤더로 보낸다)
+    const id = request.headers.get("X-Device-Id") || "";
+    if (!ALLOWED.has(id)) return new Response("forbidden", { status: 403, headers });
 
     if (request.method === "GET") {
       const key = url.pathname.slice(1);

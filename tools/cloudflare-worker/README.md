@@ -17,3 +17,5 @@ curl -X POST --data 'hello' https://uvm-macros.<계정>.workers.dev      # → 1
 curl https://uvm-macros.<계정>.workers.dev/123456                      # → hello
 ```
 번호는 7일 뒤 자동으로 지워집니다.
+
+허용 기기: `worker.js` 맨 위 `ALLOWED` 목록의 기기 ID만 사용할 수 있습니다(앱이 `X-Device-Id` 헤더로 보냄). 위 curl 테스트는 `-H "X-Device-Id: <허용된 ID>"` 를 붙여야 합니다. 고친 뒤에는 Worker를 다시 Deploy 하세요.

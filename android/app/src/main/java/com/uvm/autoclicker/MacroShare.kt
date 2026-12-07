@@ -1,5 +1,6 @@
 package com.uvm.autoclicker
 
+import android.content.Context
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
@@ -19,6 +20,9 @@ object MacroShare {
     const val SERVER_URL = "https://uvm-macros.asamo1999.workers.dev"
 
     val serverReady get() = SERVER_URL.isNotBlank()
+
+    /** 마지막 번호 서버 요청의 HTTP 상태 (403 = 이 기기는 서버 사용 승인 안 됨). 네트워크 실패면 0. */
+    @Volatile var lastStatus = 0
 
     private val NUMBER = Regex("\\d{6}")
 
@@ -40,6 +44,25 @@ object MacroShare {
         }
     } catch (_: Exception) {
         null
+    }
+
+    /** 번호 서버 GET: 기기 ID를 헤더로 보내 승인된 기기만 받게 한다. */
+    private fun serverGet(ctx: Context, url: String): String? {
+        lastStatus = 0
+        return try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            conn.setRequestProperty("X-Device-Id", License.deviceId(ctx))
+            try {
+                lastStatus = conn.responseCode
+                if (conn.responseCode != 200) null else conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** 백그라운드 스레드에서 호출. 올라온 매크로 목록(번호 순), 실패하면 null. */
@@ -67,8 +90,9 @@ object MacroShare {
         get("$RAW$file?t=${System.currentTimeMillis()}")?.trim()?.ifEmpty { null }
 
     /** 백그라운드 스레드에서 호출. 매크로 코드를 서버에 올리고 6자리 번호를 받는다. 실패하면 null. */
-    fun upload(code: String): String? {
+    fun upload(ctx: Context, code: String): String? {
         if (!serverReady) return null
+        lastStatus = 0
         return try {
             val conn = URL(SERVER_URL.trimEnd('/') + "/").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
@@ -76,8 +100,10 @@ object MacroShare {
             conn.connectTimeout = 10_000
             conn.readTimeout = 15_000
             conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            conn.setRequestProperty("X-Device-Id", License.deviceId(ctx))
             try {
                 conn.outputStream.use { it.write(code.toByteArray(Charsets.UTF_8)) }
+                lastStatus = conn.responseCode
                 if (conn.responseCode != 200) null
                 else conn.inputStream.bufferedReader().use { it.readText() }.trim().takeIf { isNumber(it) }
             } finally {
@@ -89,11 +115,11 @@ object MacroShare {
     }
 
     /** 백그라운드 스레드에서 호출. 6자리 번호로 받기: 번호 서버 → 저장소(macros/) 순서로 찾는다. */
-    fun fetch(number: String): String? {
+    fun fetch(ctx: Context, number: String): String? {
         if (!isNumber(number)) return null
         val n = number.trim()
         if (serverReady) {
-            get(SERVER_URL.trimEnd('/') + "/" + n)?.trim()?.ifEmpty { null }?.let { return it }
+            serverGet(ctx, SERVER_URL.trimEnd('/') + "/" + n)?.trim()?.ifEmpty { null }?.let { return it }
         }
         val entry = list()?.firstOrNull { it.file.startsWith("${n}_") || it.file == "$n.txt" }
         return fetchFile(entry?.file ?: "$n.txt")
