@@ -222,6 +222,7 @@ class ClickService : AccessibilityService() {
         try {
             instance = this
             wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            getSystemService(NotificationManager::class.java)?.cancel(7001) // 업데이트 후 '접근성 켜기' 안내 제거
             config = Store.load(this)
             // registerReceiver(수신기, 필터, 플래그) 3-인자 형태는 API 26부터라 안드로이드 7에서 쓰면
             // NoSuchMethodError로 접근성 켜는 순간 앱이 죽는다. 33 미만에선 2-인자 형태를 쓴다.

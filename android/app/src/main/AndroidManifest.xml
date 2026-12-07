@@ -34,6 +34,15 @@
             android:taskAffinity="com.uvm.autoclicker.settings"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- 업데이트 설치 직후 접근성이 풀렸으면 바로 켤 수 있게 알려준다 -->
+        <receiver
+            android:name=".UpdateReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name=".ApkProvider"
             android:authorities="${applicationId}.apk"
