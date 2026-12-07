@@ -92,6 +92,8 @@ class ClickService : AccessibilityService() {
         private const val TIME_CHECK_MS = 30_000L
         /** 화면 켜짐 잠금 최대 유지 시간 (안전장치, 정지하면 바로 해제) */
         private const val WAKE_LOCK_MAX_MS = 24 * 60 * 60 * 1000L
+        /** 제스처 콜백이 이 시간 안에 안 오면 멈춘 것으로 보고 다음 묶음을 강제로 이어 보낸다 */
+        private const val GESTURE_WATCHDOG_MS = 1500L
     }
 
     private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
@@ -157,6 +159,8 @@ class ClickService : AccessibilityService() {
     private var sessionFireAt: LongArray = LongArray(0)
     /** 실행 세대 번호. beginRun마다 증가시켜, 선점 시 옛 실행 루프를 무시한다. */
     private var runEpoch = 0
+    /** dispatchBatch 호출마다 증가. 늦게 도착한 콜백/워치독이 체인을 둘로 만들지 않게 막는다 */
+    private var batchSeq = 0
     /** 기본 순서에 들어가는 포인트 번호들 (예약 포인트 제외). index는 이 목록의 위치 */
     private var mainIdx: List<Int> = emptyList()
     private var index = 0
@@ -255,7 +259,11 @@ class ClickService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 
-    override fun onInterrupt() = stop()
+    override fun onInterrupt() {
+        val wasRunning = running
+        stop()
+        if (wasRunning) Toast.makeText(this, "시스템이 접근성 서비스를 중단시켜 정지했습니다", Toast.LENGTH_LONG).show()
+    }
 
     // 볼륨 키로 언제든 정지 (연타가 빨라 화면 터치가 안 먹힐 때도 동작). 이벤트는 소비하지 않아 볼륨도 평소대로 조절된다.
     override fun onKeyEvent(event: android.view.KeyEvent?): Boolean {
@@ -2302,6 +2310,7 @@ class ClickService : AccessibilityService() {
     private fun dispatchBatch() {
         if (!running) return
         val epoch = runEpoch // 선점으로 새 실행이 시작되면 이 배치 체인은 멈춘다
+        val seq = ++batchSeq
         val now = SystemClock.uptimeMillis()
         if (activeTimed < 0) activeTimed = dueTimer(now)
         if (activeTimed < 0 && mainIdx.isEmpty()) {
@@ -2499,6 +2508,7 @@ class ClickService : AccessibilityService() {
         val afterBatch = {
             if (!running) { /* 정지됨 */ }
             else if (epoch != runEpoch) diag("묶음중단: 선점됨(e$epoch→e$runEpoch)")
+            else if (seq != batchSeq) { /* 워치독이 이미 이어 보냄 — 늦은 콜백은 무시 */ }
             else {
                 updateInfo()
                 if (finished) {
@@ -2548,5 +2558,13 @@ class ClickService : AccessibilityService() {
             if (batchHasSwipe && config.swipeDebug) swipeToast("밀기 전송 실패")
             handler.postDelayed({ afterBatch() }, t.coerceAtLeast(16))
         }
+        // 워치독: 장시간 연타 중 시스템이 콜백(onCompleted/onCancelled)을 빠뜨리면 체인이 조용히 멈춘다.
+        // 예상 시간 + 여유가 지나도 다음 묶음이 안 나갔으면 직접 이어 보낸다.
+        handler.postDelayed({
+            if (running && epoch == runEpoch && seq == batchSeq) {
+                diag("워치독: 콜백 유실 → 다음 묶음 강제 진행")
+                dispatchBatch()
+            }
+        }, t + nextGap + GESTURE_WATCHDOG_MS)
     }
 }
