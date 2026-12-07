@@ -41,6 +41,38 @@ object Updater {
      * 릴리스 '목록'에서 버전 번호가 가장 높은 것(apk 첨부된 것)을 직접 고른다.
      */
     fun fetchLatest(): Release? {
+        return try {
+            fetchLatestApi()
+        } catch (apiError: Exception) {
+            // GitHub API는 같은 와이파이(IP)에서 시간당 60회로 제한돼 403이 나기도 한다.
+            // 제한이 없는 릴리스 피드(releases.atom)로 한 번 더 시도한다.
+            try {
+                fetchLatestFeed()
+            } catch (feedError: Exception) {
+                throw IllegalStateException("${apiError.message ?: apiError.javaClass.simpleName} / 피드: ${feedError.message ?: feedError.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** API 대신 releases.atom 피드에서 가장 높은 버전 번호의 릴리스를 고른다 (APK 이름은 AutoClicker-v<번호>.apk). */
+    private fun fetchLatestFeed(): Release? {
+        val conn = URL("https://github.com/$REPO/releases.atom").openConnection() as HttpURLConnection
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 10_000
+        try {
+            if (conn.responseCode == 404) return null
+            if (conn.responseCode != 200) throw IllegalStateException("HTTP ${conn.responseCode}")
+            val xml = conn.inputStream.bufferedReader().use { it.readText() }
+            val code = Regex("/releases/tag/v(\\d+)").findAll(xml).mapNotNull { it.groupValues[1].toLongOrNull() }.maxOrNull()
+                ?: return null
+            val tag = "v$code"
+            return Release(code, tag, "https://github.com/$REPO/releases/download/$tag/AutoClicker-$tag.apk")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchLatestApi(): Release? {
         val conn = URL("https://api.github.com/repos/$REPO/releases?per_page=50").openConnection() as HttpURLConnection
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.connectTimeout = 10_000

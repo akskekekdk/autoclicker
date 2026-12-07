@@ -185,17 +185,44 @@ object Store {
     /** 가장 최근 applyMacro 가 화면 안으로 끌어온 포인트 수 (안내 표시용) */
     @Volatile var lastClampedCount = 0
 
-    /** 화면 밖으로 나간 포인트를 화면 안으로 끌어온다 (해상도 정보가 없을 때의 구제용). */
+    /**
+     * 화면 밖으로 나간 포인트를 화면 안으로 끌어온다 (해상도 정보가 없을 때의 구제용).
+     * 전부 가장자리 한 점에 몰리지 않도록, 나간 쪽(왼/오른/위/아래)은 그대로 두고
+     * 얼마나 멀리 나갔는지에 비례해 가장자리 띠(화면의 10%) 안에 순서대로 펼쳐 놓는다.
+     * 화면 안에 있던 포인트는 건드리지 않는다.
+     */
     fun clampToScreen(ctx: Context, cfg: Config): Int {
         val (cw, ch) = curScreen(ctx)
         if (cw <= 0 || ch <= 0) return 0
+        val xs = fitAxis(cfg.points.map { it.x }, cw)
+        val ys = fitAxis(cfg.points.map { it.y }, ch)
         var moved = 0
-        cfg.points.forEach { p ->
-            val nx = p.x.coerceIn(0, cw - 1)
-            val ny = p.y.coerceIn(0, ch - 1)
-            if (nx != p.x || ny != p.y) { p.x = nx; p.y = ny; moved++ }
+        cfg.points.forEachIndexed { i, p ->
+            if (xs[i] != p.x || ys[i] != p.y) { p.x = xs[i]; p.y = ys[i]; moved++ }
         }
         return moved
+    }
+
+    /** 한 축(0 until size)의 좌표들에서 범위 밖 값만 가장자리 띠 안으로 비례해 옮긴다. */
+    private fun fitAxis(v: List<Int>, size: Int): List<Int> {
+        val band = (size / 10).coerceAtLeast(1)
+        val maxV = v.maxOrNull() ?: return v
+        val minV = v.minOrNull() ?: return v
+        val highSpan = (maxV - size + 1).coerceAtLeast(1) // 오른쪽/아래로 나간 최대 거리
+        val lowSpan = (-minV).coerceAtLeast(1)             // 왼쪽/위로 나간 최대 거리
+        return v.map { x ->
+            when {
+                x >= size -> {
+                    val t = (x - size + 1).toDouble() / highSpan // (0,1], 멀수록 1
+                    ((size - 1) - band * (1 - t)).toInt().coerceIn(0, size - 1)
+                }
+                x < 0 -> {
+                    val t = (-x).toDouble() / lowSpan // (0,1], 멀수록 1
+                    (band * (1 - t)).toInt().coerceIn(0, size - 1)
+                }
+                else -> x
+            }
+        }
     }
 
     // --------------------------------------------------------------- macros

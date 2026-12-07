@@ -278,7 +278,7 @@ class SettingsActivity : Activity() {
                 latest = release
                 when {
                     result.isFailure -> {
-                        updateText.text = "현재 버전 $current · 업데이트 확인 실패 (인터넷 연결 확인)"
+                        updateText.text = "현재 버전 $current · 업데이트 확인 실패 (인터넷 연결 확인)\n사유: ${result.exceptionOrNull()?.message ?: result.exceptionOrNull()?.javaClass?.simpleName}"
                         updateBtn.text = "업데이트 확인"
                     }
                     release != null && release.versionCode > Updater.currentVersionCode(this) -> {
