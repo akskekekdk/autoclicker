@@ -16,7 +16,7 @@ object MacroShare {
     private const val LIST = "https://api.github.com/repos/$REPO/contents/macros?ref=$BRANCH"
 
     /** 번호 서버(Cloudflare Worker) 주소. 비어 있으면 서버 기능은 꺼져 있다. (tools/cloudflare-worker/README.md) */
-    const val SERVER_URL = ""
+    const val SERVER_URL = "https://uvm-macros.asamo1999.workers.dev"
 
     val serverReady get() = SERVER_URL.isNotBlank()
 
