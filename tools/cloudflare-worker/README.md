@@ -18,4 +18,4 @@ curl https://uvm-macros.<계정>.workers.dev/123456                      # → h
 ```
 번호는 7일 뒤 자동으로 지워집니다.
 
-허용 기기: `worker.js` 맨 위 `ALLOWED` 목록의 기기 ID만 사용할 수 있습니다(앱이 `X-Device-Id` 헤더로 보냄). 위 curl 테스트는 `-H "X-Device-Id: <허용된 ID>"` 를 붙여야 합니다. 고친 뒤에는 Worker를 다시 Deploy 하세요.
+허용 기기: 앱의 승인 목록(`allowlist.json`)과 별개로, 이 서버에서만 따로 관리합니다. Worker → Settings → Variables 에 `ALLOWED_IDS`(쉼표로 구분, 예: `id1,id2,id3`)를 넣으면 코드를 안 고쳐도 목록을 바꿀 수 있고, 변수가 없으면 `worker.js`의 `DEFAULT_ALLOWED` 3개를 씁니다. 이 목록의 기기 ID만 사용할 수 있습니다(앱이 `X-Device-Id` 헤더로 보냄). 위 curl 테스트는 `-H "X-Device-Id: <허용된 ID>"` 를 붙여야 합니다. 고친 뒤에는 Worker를 다시 Deploy 하세요.
