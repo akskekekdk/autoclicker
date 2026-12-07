@@ -1744,7 +1744,12 @@ class ClickService : AccessibilityService() {
         }
         Store.save(this, config)
         rebuildMarkers()
-        Toast.makeText(this, "'$name' 불러왔습니다", Toast.LENGTH_SHORT).show()
+        val moved = Store.lastClampedCount
+        Toast.makeText(
+            this,
+            if (moved > 0) "'$name' 불러왔습니다 (화면 밖 포인트 ${moved}개를 안으로 옮김)" else "'$name' 불러왔습니다",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun confirmDeleteMacro(name: String) {

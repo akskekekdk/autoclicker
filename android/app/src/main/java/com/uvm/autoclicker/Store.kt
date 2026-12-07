@@ -182,6 +182,9 @@ object Store {
         cfg.screenH = ch
     }
 
+    /** 가장 최근 applyMacro 가 화면 안으로 끌어온 포인트 수 (안내 표시용) */
+    @Volatile var lastClampedCount = 0
+
     /** 화면 밖으로 나간 포인트를 화면 안으로 끌어온다 (해상도 정보가 없을 때의 구제용). */
     fun clampToScreen(ctx: Context, cfg: Config): Int {
         val (cw, ch) = curScreen(ctx)
@@ -348,6 +351,8 @@ object Store {
         m.screenW = o.optInt("screenW", 0)
         m.screenH = o.optInt("screenH", 0)
         scaleToCurrent(ctx, m)
+        // 화면 밖으로 나간 포인트는 불러올 때 자동으로 화면 안으로 끌어온다 (저장된 매크로 자체는 그대로)
+        lastClampedCount = clampToScreen(ctx, m)
         cfg.points.clear()
         cfg.points.addAll(m.points)
         cfg.repeat = m.repeat
