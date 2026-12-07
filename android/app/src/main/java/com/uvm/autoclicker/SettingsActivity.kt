@@ -673,31 +673,46 @@ class SettingsActivity : Activity() {
     }
 
     private fun showImportMacros() {
-        val field = EditText(this).apply { hint = "매크로 코드 붙여넣기"; isSingleLine = false }
+        val field = EditText(this).apply { hint = "매크로 코드 또는 6자리 번호"; isSingleLine = false }
         android.app.AlertDialog.Builder(this)
             .setTitle("매크로 가져오기")
             .setView(field)
             .setPositiveButton("불러오기") { _, _ ->
-                val txt = field.text.toString()
-                val n = Store.importMacrosBundle(this, txt)
-                if (n >= 0) {
-                    Toast.makeText(this, "매크로 ${n}개를 가져왔습니다", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val parsed = Store.parseMacroCode(txt)
-                if (parsed == null) {
-                    Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
+                val input = field.text.toString()
+                if (MacroShare.isNumber(input)) {
+                    Toast.makeText(this, "번호로 불러오는 중…", Toast.LENGTH_SHORT).show()
+                    Thread {
+                        val code = MacroShare.fetch(input)
+                        runOnUiThread {
+                            if (code == null) Toast.makeText(this, "그 번호의 매크로를 찾지 못했습니다 (번호·인터넷 확인)", Toast.LENGTH_LONG).show()
+                            else importMacroText(code)
+                        }
+                    }.start()
                 } else {
-                    val base = parsed.name.ifBlank { "가져온 매크로" }
-                    val existing = Store.macroNames(this)
-                    var cand = base; var k = 2
-                    while (cand in existing) { cand = "$base ($k)"; k++ }
-                    Store.saveMacro(this, cand, parsed.config)
-                    Toast.makeText(this, "'$cand' 가져왔습니다", Toast.LENGTH_SHORT).show()
+                    importMacroText(input)
                 }
             }
             .setNegativeButton("취소", null)
             .show()
+    }
+
+    private fun importMacroText(txt: String) {
+        val n = Store.importMacrosBundle(this, txt)
+        if (n >= 0) {
+            Toast.makeText(this, "매크로 ${n}개를 가져왔습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val parsed = Store.parseMacroCode(txt)
+        if (parsed == null) {
+            Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
+        } else {
+            val base = parsed.name.ifBlank { "가져온 매크로" }
+            val existing = Store.macroNames(this)
+            var cand = base; var k = 2
+            while (cand in existing) { cand = "$base ($k)"; k++ }
+            Store.saveMacro(this, cand, parsed.config)
+            Toast.makeText(this, "'$cand' 가져왔습니다", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun numberEdit() = EditText(this).apply {

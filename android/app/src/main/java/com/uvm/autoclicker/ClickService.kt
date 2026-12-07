@@ -1555,14 +1555,14 @@ class ClickService : AccessibilityService() {
         if (running) return
         val theme = dialogTheme
         val field = EditText(theme).apply {
-            hint = "여기에 매크로 코드를 붙여넣기"
+            hint = "매크로 코드 또는 6자리 번호"
             isSingleLine = false
             textSize = 12f
         }
         val box = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), 0)
-            addView(TextView(theme).apply { text = "친구에게 받은 매크로 코드를 붙여넣고 '불러오기'를 누르세요." })
+            addView(TextView(theme).apply { text = "받은 매크로 코드를 붙여넣거나 6자리 번호를 입력하고 '불러오기'를 누르세요." })
             addView(field)
         }
         val dialog = overlayDialog(
@@ -1570,18 +1570,18 @@ class ClickService : AccessibilityService() {
                 .setTitle("매크로 가져오기")
                 .setView(ScrollView(theme).apply { addView(box) })
                 .setPositiveButton("불러오기") { _, _ ->
-                    val text = field.text.toString()
-                    // 먼저 '모두' 번들인지 확인 → 여러 개 한 번에 병합
-                    val bundled = Store.importMacrosBundle(this, text)
-                    if (bundled >= 0) {
-                        Toast.makeText(this, "매크로 ${bundled}개를 가져왔습니다", Toast.LENGTH_SHORT).show()
-                        return@setPositiveButton
-                    }
-                    val parsed = Store.parseMacroCode(text)
-                    if (parsed == null) {
-                        Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
+                    val input = field.text.toString()
+                    if (MacroShare.isNumber(input)) {
+                        Toast.makeText(this, "번호로 불러오는 중…", Toast.LENGTH_SHORT).show()
+                        Thread {
+                            val code = MacroShare.fetch(input)
+                            handler.post {
+                                if (code == null) Toast.makeText(this, "그 번호의 매크로를 찾지 못했습니다 (번호·인터넷 확인)", Toast.LENGTH_LONG).show()
+                                else importMacroText(code)
+                            }
+                        }.start()
                     } else {
-                        promptImportName(parsed)
+                        importMacroText(input)
                     }
                 }
                 .setNegativeButton("취소", null)
@@ -1589,6 +1589,21 @@ class ClickService : AccessibilityService() {
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
         dialog.show()
         field.requestFocus()
+    }
+
+    private fun importMacroText(text: String) {
+        // 먼저 '모두' 번들인지 확인 → 여러 개 한 번에 병합
+        val bundled = Store.importMacrosBundle(this, text)
+        if (bundled >= 0) {
+            Toast.makeText(this, "매크로 ${bundled}개를 가져왔습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val parsed = Store.parseMacroCode(text)
+        if (parsed == null) {
+            Toast.makeText(this, "올바른 매크로 코드가 아닙니다", Toast.LENGTH_SHORT).show()
+        } else {
+            promptImportName(parsed)
+        }
     }
 
     /** 가져온 매크로를 저장할 이름을 물어본다 (겹치지 않는 이름을 미리 제안). */
