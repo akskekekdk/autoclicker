@@ -2178,6 +2178,17 @@ class ClickService : AccessibilityService() {
             val cy = m.params.y + markerPx / 2
             intArrayOf(cx - half, cy - half, cx + half, cy + half)
         }.toMutableList()
+        // 실제 터치 위치(targets)가 마커 중심과 다르면(화면 밖 좌표를 화면 안으로 제한한 경우 등) 거기에도 구멍을 둔다.
+        // 안 그러면 우리가 보낸 자동 터치가 감지층에 걸려 '화면 터치로 정지'가 되어 버린다.
+        targets.forEachIndexed { i, t ->
+            val m = markers.getOrNull(i) ?: return@forEachIndexed
+            val mcx = m.params.x + markerPx / 2
+            val mcy = m.params.y + markerPx / 2
+            if (abs(t[0] - mcx) > 1f || abs(t[1] - mcy) > 1f) {
+                val tx = t[0].toInt(); val ty = t[1].toInt()
+                holes.add(intArrayOf(tx - half, ty - half, tx + half, ty + half))
+            }
+        }
         // 패널(정지 버튼 포함) 영역도 구멍으로 남겨 실행 중에도 버튼을 누를 수 있게 한다
         panel?.let { pv ->
             val pw = if (pv.width > 0) pv.width else dp(120)
