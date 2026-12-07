@@ -132,6 +132,7 @@ class ClickService : AccessibilityService() {
     /** 눈 버튼: 마커(매크로 포인트)를 화면에서 숨길지. 앱을 켤 때마다 기본값(보임)으로 시작한다. */
     private var markersHidden = false
     private var eyeBtn: TextView? = null
+    private var macroBtn: TextView? = null
     /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 보여주는 별도 오버레이 */
     private var scheduleView: TextView? = null
     private var scheduleParams: WindowManager.LayoutParams? = null
@@ -507,7 +508,7 @@ class ClickService : AccessibilityService() {
             },
             panelButton("🔁", "반복") { showRepeatDialog() },
             panelButton("⏰", "예약") { showScheduleDialog() },
-            panelButton("💾", "매크로") { showMacroDialog() },
+            panelButton("💾", "매크로") { showMacroDialog() }.also { macroBtn = it },
             panelButton("⚙", "설정") { openSettings() },
             orientBtn,
             panelButton("✕", "닫기") { hidePanel() },
@@ -581,10 +582,11 @@ class ClickService : AccessibilityService() {
     private fun setMinimized(value: Boolean) {
         minimized = value
         foldable.forEach { it.visibility = if (value) View.GONE else View.VISIBLE }
-        // 접어도 시작/정지와 숨기기/보이기 버튼은 그대로 보이게 둔다 (접은 채로도 시작·정지·숨기기 가능).
+        // 접어도 시작/정지, 숨기기/보이기, 매크로 버튼은 그대로 보이게 둔다 (접은 채로도 시작·정지·숨기기 가능).
         if (value) {
             playBtn.visibility = View.VISIBLE
             eyeBtn?.visibility = View.VISIBLE
+            macroBtn?.visibility = View.VISIBLE // 접어도 매크로 선택(불러오기)은 바로 할 수 있게
         }
         foldBtn.text = if (value) buttonText("▼", "펼치기") else buttonText("▲", "접기")
         applyMarkerVisibility()
