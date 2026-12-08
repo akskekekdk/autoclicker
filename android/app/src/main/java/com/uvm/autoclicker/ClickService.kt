@@ -170,6 +170,8 @@ class ClickService : AccessibilityService() {
     private var dispatchFailSince = 0L
     /** 이번 실행에서 워치독이 콜백 유실을 복구한 횟수 */
     private var watchdogFires = 0
+    /** 대기 중인 워치독 (묶음마다 새로 걸되 이전 것은 지워서 1ms 연타 30분 동안 예약이 쌓이지 않게 한다) */
+    private var watchdogRunnable: Runnable? = null
     /** 기본 순서에 들어가는 포인트 번호들 (예약 포인트 제외). index는 이 목록의 위치 */
     private var mainIdx: List<Int> = emptyList()
     private var index = 0
@@ -1153,7 +1155,7 @@ class ClickService : AccessibilityService() {
 
     private fun updateInfo() {
         if (!::infoText.isInitialized) return
-        infoText.text = if (running && startAt > 0) {
+        val newInfo = if (running && startAt > 0) {
             val sec = ((startAt - SystemClock.uptimeMillis()).coerceAtLeast(0) + 999) / 1000
             val head = if (scheduleSessions.isNotEmpty()) "${sessionIdx + 2}번 세션까지" else "시작까지"
             "$head\n${formatSec(sec.toInt())}"
@@ -1170,6 +1172,8 @@ class ClickService : AccessibilityService() {
             val name = config.currentMacro.let { if (it.length > 6) it.take(5) + "…" else it }
             if (name.isEmpty()) "${config.points.size}개" else "${config.points.size}개\n$name"
         }
+        // 1ms 연타처럼 묶음이 초당 수십~수백 번 돌 때, 같은 글자를 계속 다시 그리지 않도록 바뀔 때만 갱신한다
+        if (infoText.text.toString() != newInfo) infoText.text = newInfo
     }
 
     // ---------------------------------------------------------- point edits
@@ -2706,7 +2710,8 @@ class ClickService : AccessibilityService() {
         }
         // 워치독: 장시간 연타 중 시스템이 콜백(onCompleted/onCancelled)을 빠뜨리면 체인이 조용히 멈춘다.
         // 예상 시간 + 여유가 지나도 다음 묶음이 안 나갔으면 직접 이어 보낸다.
-        handler.postDelayed({
+        watchdogRunnable?.let { handler.removeCallbacks(it) }
+        val wd = Runnable {
             if (running && epoch == runEpoch && seq == batchSeq) {
                 diag("워치독: 콜백 유실 → 다음 묶음 강제 진행")
                 watchdogFires++
@@ -2715,7 +2720,9 @@ class ClickService : AccessibilityService() {
                 }
                 dispatchBatch()
             }
-        }, t + nextGap + GESTURE_WATCHDOG_MS)
+        }
+        watchdogRunnable = wd
+        handler.postDelayed(wd, t + nextGap + GESTURE_WATCHDOG_MS)
     }
 
     /**
