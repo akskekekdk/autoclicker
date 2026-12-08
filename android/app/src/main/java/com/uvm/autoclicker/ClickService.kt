@@ -96,6 +96,8 @@ class ClickService : AccessibilityService() {
         private const val WAKE_LOCK_MAX_MS = 24 * 60 * 60 * 1000L
         /** 제스처 콜백이 이 시간 안에 안 오면 멈춘 것으로 보고 다음 묶음을 강제로 이어 보낸다 */
         private const val GESTURE_WATCHDOG_MS = 1500L
+        /** dispatchGesture 실패가 이 시간 넘게 이어지면 연결 끊김으로 본다 */
+        private const val DISPATCH_FAIL_LIMIT_MS = 3000L
     }
 
     private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
@@ -164,6 +166,10 @@ class ClickService : AccessibilityService() {
     private var runEpoch = 0
     /** dispatchBatch 호출마다 증가. 늦게 도착한 콜백/워치독이 체인을 둘로 만들지 않게 막는다 */
     private var batchSeq = 0
+    /** dispatchGesture 가 연속으로 실패하기 시작한 시각 (0 = 정상). 접근성 연결이 끊기면 계속 false 가 나온다 */
+    private var dispatchFailSince = 0L
+    /** 이번 실행에서 워치독이 콜백 유실을 복구한 횟수 */
+    private var watchdogFires = 0
     /** 기본 순서에 들어가는 포인트 번호들 (예약 포인트 제외). index는 이 목록의 위치 */
     private var mainIdx: List<Int> = emptyList()
     private var index = 0
@@ -1863,6 +1869,8 @@ class ClickService : AccessibilityService() {
             return
         }
         running = true
+        watchdogFires = 0
+        dispatchFailSince = 0L
         prevHighlight = -1
         runStartedAt = SystemClock.uptimeMillis()
         lastBreatheAt = runStartedAt
@@ -2670,6 +2678,7 @@ class ClickService : AccessibilityService() {
         val callback = object : GestureResultCallback() {
             override fun onCompleted(g: GestureDescription?) {
                 if (!running) return
+                dispatchFailSince = 0L
                 if (batchHasSwipe && config.swipeDebug) swipeToast("밀기 완료")
                 handler.postDelayed({ afterBatch() }, nextGap)
             }
@@ -2683,16 +2692,46 @@ class ClickService : AccessibilityService() {
             }
         }
         if (!dispatchGesture(builder.build(), callback, handler)) {
+            // false = 접근성 서비스 연결이 끊긴 상태. 예전에는 이걸 무시하고 계속 돌아 '켜져 있는데 클릭이 전혀 안 되는' 멈춤이 됐다.
+            val nowF = SystemClock.uptimeMillis()
+            if (dispatchFailSince == 0L) dispatchFailSince = nowF
+            if (nowF - dispatchFailSince > DISPATCH_FAIL_LIMIT_MS) {
+                onGestureLinkLost()
+                return
+            }
             if (batchHasSwipe && config.swipeDebug) swipeToast("밀기 전송 실패")
             handler.postDelayed({ afterBatch() }, t.coerceAtLeast(16))
+        } else {
+            dispatchFailSince = 0L
         }
         // 워치독: 장시간 연타 중 시스템이 콜백(onCompleted/onCancelled)을 빠뜨리면 체인이 조용히 멈춘다.
         // 예상 시간 + 여유가 지나도 다음 묶음이 안 나갔으면 직접 이어 보낸다.
         handler.postDelayed({
             if (running && epoch == runEpoch && seq == batchSeq) {
                 diag("워치독: 콜백 유실 → 다음 묶음 강제 진행")
+                watchdogFires++
+                if (watchdogFires == 1) {
+                    Toast.makeText(this, "클릭 신호가 끊겨 자동 복구했습니다 (다시 끊기면 접근성을 껐다 켜세요)", Toast.LENGTH_LONG).show()
+                }
                 dispatchBatch()
             }
         }, t + nextGap + GESTURE_WATCHDOG_MS)
+    }
+
+    /**
+     * dispatchGesture 가 몇 초 넘게 계속 실패하면 접근성 서비스 연결이 끊긴 것이다.
+     * 조용히 헛돌지 않고 원인을 남기고, 멈춘 뒤 다시 켜는 방법을 알려준다.
+     */
+    private fun onGestureLinkLost() {
+        val min = (SystemClock.uptimeMillis() - runStartedAt) / 60_000
+        Store.recordCrash(
+            this,
+            "제스처 전송이 ${DISPATCH_FAIL_LIMIT_MS / 1000}초 넘게 실패 → 접근성 연결 끊김 추정\n" +
+                "실행 ${min}분 경과 · 워치독 복구 ${watchdogFires}회\n" +
+                "안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}"
+        )
+        stop()
+        AutoEnable.notifyEnable(this, "접근성 연결이 끊겨 정지했습니다. 눌러서 '오토 클리커'를 껐다 다시 켜세요")
+        Toast.makeText(this, "접근성 연결이 끊겨 정지했습니다 (접근성에서 껐다 켜세요)", Toast.LENGTH_LONG).show()
     }
 }
