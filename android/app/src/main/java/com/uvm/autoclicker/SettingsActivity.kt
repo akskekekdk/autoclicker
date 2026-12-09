@@ -114,6 +114,26 @@ class SettingsActivity : Activity() {
             }
         }
 
+        // 실행 기록 — 멈췄을 때 마지막 줄들을 보면 언제·왜 멈췄는지 알 수 있다
+        Store.runLog(this)?.let { log ->
+            card("📋 실행 기록 (멈췄을 때 복사해 보내주세요)").apply {
+                addView(TextView(this@SettingsActivity).apply {
+                    text = log
+                    textSize = 11f
+                    setTextIsSelectable(true)
+                })
+                addView(button("기록 복사") {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("runlog", log))
+                    Toast.makeText(this@SettingsActivity, "복사했습니다", Toast.LENGTH_SHORT).show()
+                })
+                addView(button("기록 지우기") {
+                    Store.clearRunLog(this@SettingsActivity)
+                    Toast.makeText(this@SettingsActivity, "지웠습니다 (화면을 다시 열면 사라집니다)", Toast.LENGTH_SHORT).show()
+                })
+            }
+        }
+
         // 앱 업데이트
         card("앱 업데이트").apply {
             updateText = text("현재 버전 ${Updater.currentVersionName(this@SettingsActivity)}")

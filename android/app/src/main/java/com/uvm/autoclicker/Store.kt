@@ -403,6 +403,30 @@ object Store {
     // 로그캣을 못 보는 사용자 기기의 오류를 설정 화면에서 바로 읽을 수 있게 저장한다.
     private const val CRASH_KEY = "last_crash"
 
+    // ------------------------------------------------------------- 실행 기록(멈춤 원인 확인용)
+    // 세션 전환·워치독·정지 이유·30초마다의 생존 신호를 최근 60줄만 남겨 설정 화면에서 볼 수 있게 한다.
+    private const val RUNLOG_KEY = "run_log"
+    private const val RUNLOG_MAX_LINES = 60
+    private val runLogLock = Any()
+
+    fun appendRunLog(ctx: Context, msg: String) {
+        try {
+            synchronized(runLogLock) {
+                val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                val lines = (prefs(ctx).getString(RUNLOG_KEY, "") ?: "").split('\n').filter { it.isNotBlank() }.toMutableList()
+                lines.add("$t $msg")
+                while (lines.size > RUNLOG_MAX_LINES) lines.removeAt(0)
+                prefs(ctx).edit().putString(RUNLOG_KEY, lines.joinToString("\n")).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun runLog(ctx: Context): String? = prefs(ctx).getString(RUNLOG_KEY, null)?.takeIf { it.isNotBlank() }
+
+    fun clearRunLog(ctx: Context) {
+        try { prefs(ctx).edit().remove(RUNLOG_KEY).apply() } catch (_: Exception) {}
+    }
+
     fun recordCrash(ctx: Context, text: String) {
         try { prefs(ctx).edit().putString(CRASH_KEY, text).apply() } catch (_: Exception) {}
     }

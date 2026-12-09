@@ -98,6 +98,7 @@ class ClickService : AccessibilityService() {
         private const val GESTURE_WATCHDOG_MS = 1500L
         /** dispatchGesture 실패가 이 시간 넘게 이어지면 연결 끊김으로 본다 */
         private const val DISPATCH_FAIL_LIMIT_MS = 3000L
+        private const val HEARTBEAT_MS = 30_000L
     }
 
     private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
@@ -172,6 +173,24 @@ class ClickService : AccessibilityService() {
     private var watchdogFires = 0
     /** 대기 중인 워치독 (묶음마다 새로 걸되 이전 것은 지워서 1ms 연타 30분 동안 예약이 쌓이지 않게 한다) */
     private var watchdogRunnable: Runnable? = null
+    // 실행 기록용 카운터 (설정 화면 '실행 기록'에 30초마다 요약이 남는다)
+    private var sentCount = 0L
+    private var doneCount = 0L
+    private var cancelCount = 0L
+    private var consecCancel = 0
+    private var lastDoneAt = 0L
+    private var lastStopReason = "버튼/기타"
+    private fun runLog(msg: String) = Store.appendRunLog(this, msg)
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val now = SystemClock.uptimeMillis()
+            val min = (now - runStartedAt) / 60_000
+            val ago = if (lastDoneAt == 0L) -1 else (now - lastDoneAt) / 1000
+            runLog("♥ ${min}분 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
+            handler.postDelayed(this, HEARTBEAT_MS)
+        }
+    }
     /** 기본 순서에 들어가는 포인트 번호들 (예약 포인트 제외). index는 이 목록의 위치 */
     private var mainIdx: List<Int> = emptyList()
     private var index = 0
@@ -307,6 +326,7 @@ class ClickService : AccessibilityService() {
 
     override fun onInterrupt() {
         val wasRunning = running
+        lastStopReason = "시스템이 접근성 서비스를 중단(onInterrupt)"
         stop()
         if (wasRunning) Toast.makeText(this, "시스템이 접근성 서비스를 중단시켜 정지했습니다", Toast.LENGTH_LONG).show()
     }
@@ -317,6 +337,7 @@ class ClickService : AccessibilityService() {
             (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
                 event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)
         ) {
+            lastStopReason = "볼륨 키"
             stop()
             Toast.makeText(this, "볼륨 키로 정지했습니다", Toast.LENGTH_SHORT).show()
         }
@@ -1809,6 +1830,7 @@ class ClickService : AccessibilityService() {
 
     private fun stopByTouch() {
         if (!running) return
+        lastStopReason = "화면 터치(정지 방식 설정)"
         stop()
         stoppedByTouchAt = SystemClock.uptimeMillis()
         Toast.makeText(this, "화면 터치로 정지했습니다", Toast.LENGTH_SHORT).show()
@@ -1882,6 +1904,10 @@ class ClickService : AccessibilityService() {
         prevHighlight = -1
         runStartedAt = SystemClock.uptimeMillis()
         lastBreatheAt = runStartedAt
+        sentCount = 0; doneCount = 0; cancelCount = 0; consecCancel = 0; lastDoneAt = 0L
+        lastStopReason = "버튼/기타"
+        runLog("▶ 시작 (포인트 ${config.points.size}개, 최고속도=${config.maxSpeed})")
+        handler.removeCallbacks(heartbeat); handler.postDelayed(heartbeat, HEARTBEAT_MS)
         showRunNotification()
         playBtn.text = buttonText("■", "정지")
         setMarkersTouchable(false)
@@ -1962,6 +1988,7 @@ class ClickService : AccessibilityService() {
         val name = scheduleSessions[target].macro.ifEmpty { "현재 매크로" }
         // 세션 시작 알림은 진단(동작 진단)일 때만. 평소엔 아무 창도 띄우지 않는다(속도/방해 최소화).
         diag("세션${target + 1} 시작: $name (${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
+        runLog("세션${target + 1} 시작: $name (포인트 ${config.points.size}개, ${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
         beginRun()
     }
 
@@ -2250,7 +2277,7 @@ class ClickService : AccessibilityService() {
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_STOP) stop()
+            if (intent?.action == ACTION_STOP) { lastStopReason = "알림의 정지 버튼"; stop() }
         }
     }
 
@@ -2266,6 +2293,7 @@ class ClickService : AccessibilityService() {
 
     fun stop() {
         if (!running) return
+        runLog("■ 정지: $lastStopReason (실행 ${(SystemClock.uptimeMillis() - runStartedAt) / 60_000}분, 보냄=$sentCount 완료=$doneCount 취소=$cancelCount)")
         running = false
         removeDiag() // 정지하면 진단 상자도 없앤다
         hideRunNotification()
@@ -2727,18 +2755,22 @@ class ClickService : AccessibilityService() {
             override fun onCompleted(g: GestureDescription?) {
                 if (!running) return
                 dispatchFailSince = 0L
+                doneCount++; consecCancel = 0; lastDoneAt = SystemClock.uptimeMillis()
                 if (batchHasSwipe && config.swipeDebug) swipeToast("밀기 완료")
                 handler.postDelayed({ afterBatch() }, nextGap)
             }
 
             override fun onCancelled(g: GestureDescription?) {
                 if (!running) return
+                cancelCount++; consecCancel++
+                if (consecCancel == 50) runLog("⚠ 제스처 취소 50번 연속 — 입력이 막혔을 수 있음 (간격을 늘려 재시도)")
                 if (batchHasSwipe && config.swipeDebug) swipeToast("밀기 취소됨")
                 // 제스처 취소는 사용자 터치뿐 아니라 게임의 입력 가로채기·화면 전환으로도 일어나므로
                 // 이것으로 매크로를 멈추지 않는다 (오작동 방지). 화면 터치 정지는 감지층(catcher)이 담당한다.
-                handler.postDelayed({ afterBatch() }, nextGap)
+                handler.postDelayed({ afterBatch() }, if (consecCancel >= 50) nextGap.coerceAtLeast(100) else nextGap)
             }
         }
+        sentCount++
         if (!dispatchGesture(builder.build(), callback, handler)) {
             // false = 접근성 서비스 연결이 끊긴 상태. 예전에는 이걸 무시하고 계속 돌아 '켜져 있는데 클릭이 전혀 안 되는' 멈춤이 됐다.
             val nowF = SystemClock.uptimeMillis()
@@ -2759,6 +2791,7 @@ class ClickService : AccessibilityService() {
             if (running && epoch == runEpoch && seq == batchSeq) {
                 diag("워치독: 콜백 유실 → 다음 묶음 강제 진행")
                 watchdogFires++
+                if (watchdogFires <= 5 || watchdogFires % 50 == 0) runLog("워치독 복구 #$watchdogFires (콜백 유실)")
                 if (watchdogFires == 1) {
                     Toast.makeText(this, "클릭 신호가 끊겨 자동 복구했습니다 (다시 끊기면 접근성을 껐다 켜세요)", Toast.LENGTH_LONG).show()
                 }
@@ -2781,6 +2814,7 @@ class ClickService : AccessibilityService() {
                 "실행 ${min}분 경과 · 워치독 복구 ${watchdogFires}회\n" +
                 "안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}"
         )
+        lastStopReason = "접근성 연결 끊김(제스처 전송 3초 이상 실패)"
         stop()
         AutoEnable.notifyEnable(this, "접근성 연결이 끊겨 정지했습니다. 눌러서 '오토 클리커'를 껐다 다시 켜세요")
         Toast.makeText(this, "접근성 연결이 끊겨 정지했습니다 (접근성에서 껐다 켜세요)", Toast.LENGTH_LONG).show()
