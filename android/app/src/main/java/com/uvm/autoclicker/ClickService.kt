@@ -669,8 +669,11 @@ class ClickService : AccessibilityService() {
         val gap = dp(6)
         var x = panelParams.x + pw + gap
         if (x + sw > dm.widthPixels) x = panelParams.x - sw - gap // 오른쪽이 넘치면 왼쪽
-        p.x = x.coerceIn(0, (dm.widthPixels - sw).coerceAtLeast(0))
-        p.y = panelParams.y.coerceIn(0, (dm.heightPixels - sh).coerceAtLeast(0))
+        val nx = x.coerceIn(0, (dm.widthPixels - sw).coerceAtLeast(0))
+        val ny = panelParams.y.coerceIn(0, (dm.heightPixels - sh).coerceAtLeast(0))
+        if (nx == p.x && ny == p.y) return // 위치가 그대로면 매초 창을 다시 배치하지 않는다
+        p.x = nx
+        p.y = ny
         wm.updateViewLayout(v, p)
     }
 
@@ -1873,6 +1876,7 @@ class ClickService : AccessibilityService() {
             return
         }
         running = true
+        tickErrorLogged = false
         watchdogFires = 0
         dispatchFailSince = 0L
         prevHighlight = -1
@@ -1911,8 +1915,13 @@ class ClickService : AccessibilityService() {
     private fun scheduleSessionTick() {
         handler.postDelayed({
             if (running && scheduleSessions.isNotEmpty()) {
-                advanceSession()
-                updateScheduleView() // 남은 시간 카운트다운을 매초 갱신
+                // 몇십 분~몇 시간 대기하는 동안 어떤 예외가 나도 앱이 죽지 않고 다음 틱을 이어가게 한다
+                try {
+                    advanceSession()
+                    updateScheduleView() // 남은 시간 카운트다운을 매초 갱신
+                } catch (e: Throwable) {
+                    recordTickError("예약 세션 틱", e)
+                }
                 scheduleSessionTick()
             }
         }, 1000)
@@ -2034,12 +2043,17 @@ class ClickService : AccessibilityService() {
     private fun scheduleStartCountdown() {
         handler.postDelayed({
             if (!running || startAt == 0L) return@postDelayed
-            if (SystemClock.uptimeMillis() >= startAt) {
-                startAt = 0L
-                beginRun()
-            } else {
-                updateInfo()
-                scheduleStartCountdown()
+            try {
+                if (SystemClock.uptimeMillis() >= startAt) {
+                    startAt = 0L
+                    beginRun()
+                } else {
+                    updateInfo()
+                    scheduleStartCountdown()
+                }
+            } catch (e: Throwable) {
+                recordTickError("시작 대기 카운트다운", e)
+                if (running && startAt > 0L) scheduleStartCountdown()
             }
             Unit
         }, ((startAt - SystemClock.uptimeMillis()) % 1000).let { if (it <= 0) 1000L else it })
@@ -2052,7 +2066,7 @@ class ClickService : AccessibilityService() {
     }
 
     private val keepAliveRunnable = Runnable {
-        if (running && startAt > 0 && config.keepAliveSec > 0 && markers.isNotEmpty()) {
+        if (running && startAt > 0 && config.keepAliveSec > 0 && markers.isNotEmpty()) try {
             val v = markers[0].view
             val loc = IntArray(2)
             v.getLocationOnScreen(loc)
@@ -2065,7 +2079,22 @@ class ClickService : AccessibilityService() {
                 .build()
             dispatchGesture(g, null, handler)
             scheduleKeepAlive()
+        } catch (e: Throwable) {
+            recordTickError("대기 중 유지 탭", e)
+            scheduleKeepAlive()
         }
+    }
+
+    /** 대기 틱에서 난 예외를 오류 기록에 남긴다 (앱은 죽이지 않는다). 같은 오류가 반복돼도 첫 기록만 남긴다. */
+    private var tickErrorLogged = false
+    private fun recordTickError(where: String, e: Throwable) {
+        if (tickErrorLogged) return
+        tickErrorLogged = true
+        try {
+            val sw = java.io.StringWriter()
+            e.printStackTrace(java.io.PrintWriter(sw))
+            Store.recordCrash(this, "$where 오류 (앱은 계속 동작)\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw")
+        } catch (_: Throwable) {}
     }
 
     /** 실제 실행 시작: 실행 시간 제한과 예약 포인트 시각은 이때부터 센다. */
@@ -2181,10 +2210,25 @@ class ClickService : AccessibilityService() {
             .setContentIntent(openPi)
             .addAction(Notification.Action.Builder(null, "정지", stopPi).build())
             .build()
+        // 실행·예약 대기 중에는 포그라운드 서비스로 올려 제조사 절전(OPPO 등)이 오래 대기하는 앱을 죽이지 못하게 한다.
+        // (안드로이드 10+ 는 포그라운드 유형 선언이 필요해 기존처럼 일반 알림만 쓴다)
+        if (Build.VERSION.SDK_INT < 29) {
+            try {
+                startForeground(NOTIF_ID, n)
+                foregroundOn = true
+                return
+            } catch (_: Throwable) { /* 실패하면 아래 일반 알림 */ }
+        }
         nm.notify(NOTIF_ID, n)
     }
 
+    private var foregroundOn = false
+
     private fun hideRunNotification() {
+        if (foregroundOn) {
+            try { stopForeground(true) } catch (_: Throwable) {}
+            foregroundOn = false
+        }
         getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
     }
 
