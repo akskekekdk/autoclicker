@@ -181,13 +181,45 @@ class ClickService : AccessibilityService() {
     private var lastDoneAt = 0L
     private var lastStopReason = "버튼/기타"
     private fun runLog(msg: String) = Store.appendRunLog(this, msg)
+    // 메인 스레드가 굳었는지 별도 스레드에서 감시한다. 굳으면 어디서 막혔는지(스택)를 실행 기록에 남긴다.
+    @Volatile private var pingAck = 0L
+    @Volatile private var pingGen = 0
+    private fun startPingThread() {
+        val gen = ++pingGen
+        Thread {
+            var stalled = false
+            var stalledRounds = 0
+            try {
+                while (running && gen == pingGen) {
+                    pingAck = 0L
+                    handler.post { pingAck = SystemClock.uptimeMillis() }
+                    Thread.sleep(5000)
+                    if (!running || gen != pingGen) break
+                    if (pingAck == 0L) {
+                        stalledRounds++
+                        if (stalledRounds == 1 || stalledRounds % 6 == 0) {
+                            val st = Looper.getMainLooper().thread.stackTrace.take(14)
+                                .joinToString(" < ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+                            runLog("🚨 메인 스레드 ${stalledRounds * 5}초째 응답 없음: $st")
+                        }
+                        stalled = true
+                    } else if (stalled) {
+                        runLog("메인 스레드 복귀 (${stalledRounds * 5}초 정지)")
+                        stalled = false; stalledRounds = 0
+                    }
+                }
+            } catch (_: Throwable) {}
+        }.apply { isDaemon = true; name = "uvm-ping" }.start()
+    }
     private val heartbeat = object : Runnable {
         override fun run() {
             if (!running) return
             val now = SystemClock.uptimeMillis()
             val min = (now - runStartedAt) / 60_000
             val ago = if (lastDoneAt == 0L) -1 else (now - lastDoneAt) / 1000
-            runLog("♥ ${min}분 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
+            val rt = Runtime.getRuntime()
+            val memMb = (rt.totalMemory() - rt.freeMemory()) / 1048576
+            runLog("♥ ${min}분 메모리=${memMb}/${rt.maxMemory() / 1048576}MB 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
             handler.postDelayed(this, HEARTBEAT_MS)
         }
     }
@@ -1908,6 +1940,7 @@ class ClickService : AccessibilityService() {
         lastStopReason = "버튼/기타"
         runLog("▶ 시작 (포인트 ${config.points.size}개, 최고속도=${config.maxSpeed})")
         handler.removeCallbacks(heartbeat); handler.postDelayed(heartbeat, HEARTBEAT_MS)
+        startPingThread()
         showRunNotification()
         playBtn.text = buttonText("■", "정지")
         setMarkersTouchable(false)
