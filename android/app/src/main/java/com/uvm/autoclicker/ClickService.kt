@@ -173,6 +173,7 @@ class ClickService : AccessibilityService() {
     private var watchdogFires = 0
     /** 대기 중인 워치독 (묶음마다 새로 걸되 이전 것은 지워서 1ms 연타 30분 동안 예약이 쌓이지 않게 한다) */
     private var watchdogRunnable: Runnable? = null
+    private var lastWatchdogAt = 0L
     // 실행 기록용 카운터 (설정 화면 '실행 기록'에 30초마다 요약이 남는다)
     private var sentCount = 0L
     private var doneCount = 0L
@@ -2784,6 +2785,8 @@ class ClickService : AccessibilityService() {
                 nextGap = nextGap.coerceAtLeast(BREATHE_PAUSE_MS)
             }
         }
+        // 시스템이 신호를 빠뜨리거나 취소가 생기기 시작하면(입력 처리가 밀리는 중) 잠시 숨 돌릴 틈을 둔다
+        if (watchdogFires > 0 && SystemClock.uptimeMillis() - lastWatchdogAt < 120_000L) nextGap = nextGap.coerceAtLeast(30)
         val callback = object : GestureResultCallback() {
             override fun onCompleted(g: GestureDescription?) {
                 if (!running) return
@@ -2824,6 +2827,7 @@ class ClickService : AccessibilityService() {
             if (running && epoch == runEpoch && seq == batchSeq) {
                 diag("워치독: 콜백 유실 → 다음 묶음 강제 진행")
                 watchdogFires++
+                lastWatchdogAt = SystemClock.uptimeMillis()
                 if (watchdogFires <= 5 || watchdogFires % 50 == 0) runLog("워치독 복구 #$watchdogFires (콜백 유실)")
                 if (watchdogFires == 1) {
                     Toast.makeText(this, "클릭 신호가 끊겨 자동 복구했습니다 (다시 끊기면 접근성을 껐다 켜세요)", Toast.LENGTH_LONG).show()
@@ -2832,7 +2836,9 @@ class ClickService : AccessibilityService() {
             }
         }
         watchdogRunnable = wd
-        handler.postDelayed(wd, t + nextGap + GESTURE_WATCHDOG_MS)
+        // 복구가 잦을수록 여유를 늘린다: 느려진 에뮬레이터의 '늦은 완료'를 '유실'로 오해해 새 제스처로 끊어 버리면 오히려 취소가 늘어난다
+        val margin = (GESTURE_WATCHDOG_MS * (1 + watchdogFires.coerceAtMost(4))).coerceAtMost(6000L)
+        handler.postDelayed(wd, t + nextGap + margin)
     }
 
     /**
