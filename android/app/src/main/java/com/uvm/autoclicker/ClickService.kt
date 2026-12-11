@@ -232,6 +232,7 @@ class ClickService : AccessibilityService() {
             val rt = Runtime.getRuntime()
             val memMb = (rt.totalMemory() - rt.freeMemory()) / 1048576
             runLog("♥ ${min}분 메모리=${memMb}/${rt.maxMemory() / 1048576}MB 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
+            updateInfo()
             handler.postDelayed(this, HEARTBEAT_MS)
         }
     }
@@ -1241,7 +1242,12 @@ class ClickService : AccessibilityService() {
             if (name.isEmpty()) "${config.points.size}개" else "${config.points.size}개\n$name"
         }
         // 1ms 연타처럼 묶음이 초당 수십~수백 번 돌 때, 같은 글자를 계속 다시 그리지 않도록 바뀔 때만 갱신한다
-        if (infoText.text.toString() != newInfo) infoText.text = newInfo
+        // 디버그 모드: 반복 수 아래에 현재/전체 메모리(MB)를 보여 준다
+        val shown = if (config.swipeDebug) {
+            val rt = Runtime.getRuntime()
+            "$newInfo\n${(rt.totalMemory() - rt.freeMemory()) / 1048576}/${rt.maxMemory() / 1048576}MB"
+        } else newInfo
+        if (infoText.text.toString() != shown) infoText.text = shown
     }
 
     // ---------------------------------------------------------- point edits
