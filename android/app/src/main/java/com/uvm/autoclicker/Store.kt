@@ -125,6 +125,8 @@ data class Config(
     var splitDistinctTaps: Boolean = false,
     /** screenW/H 가 '실제 화면 전체 크기'(내비게이션 바 포함)로 기록됐는지. false = 예전 방식(앱 영역 크기)으로 기록된 값 */
     var screenReal: Boolean = false,
+    /** 패널 아래에 메모리 사용량 표시 (기본 꺼짐) */
+    var showMemory: Boolean = false,
 )
 
 object Store {
@@ -531,6 +533,7 @@ object Store {
             o.optInt("screenH", 0),
             o.optBoolean("splitDistinctTaps", false),
             screenReal = o.optBoolean("screenReal", false),
+            showMemory = o.optBoolean("showMemory", false),
         )
     }
 
@@ -575,5 +578,6 @@ object Store {
             .put("screenH", cfg.screenH)
             .put("splitDistinctTaps", cfg.splitDistinctTaps)
             .put("screenReal", cfg.screenReal)
+            .put("showMemory", cfg.showMemory)
     }
 }

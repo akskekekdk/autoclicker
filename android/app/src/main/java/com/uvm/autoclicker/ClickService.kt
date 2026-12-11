@@ -143,7 +143,10 @@ class ClickService : AccessibilityService() {
     private val memHandler = Handler(Looper.getMainLooper())
     private val memTick = object : Runnable {
         override fun run() {
-            val v = memView ?: return
+            if (panel == null) return
+            if (!config.showMemory) { if (memView != null) hideMemViewOnly(); memHandler.postDelayed(this, 2000); return }
+            if (memView == null) createMemView()
+            val v = memView ?: run { memHandler.postDelayed(this, 2000); return }
             val rt = Runtime.getRuntime()
             val txt = "메모리 ${(rt.totalMemory() - rt.freeMemory()) / 1048576}/${rt.maxMemory() / 1048576}MB"
             if (v.text.toString() != txt) v.text = txt
@@ -162,7 +165,14 @@ class ClickService : AccessibilityService() {
         p.x = nx; p.y = ny
         try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
     }
+    private fun hideMemViewOnly() {
+        memView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        memView = null
+    }
     private fun showMemView() {
+        memHandler.removeCallbacks(memTick); memHandler.post(memTick)
+    }
+    private fun createMemView() {
         if (memView != null) return
         val v = TextView(this).apply {
             textSize = 10f
@@ -173,7 +183,6 @@ class ClickService : AccessibilityService() {
         val lp = overlayParams(0, 0).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE }
         try { wm.addView(v, lp) } catch (_: Exception) { return }
         memView = v
-        memHandler.removeCallbacks(memTick); memHandler.post(memTick)
     }
     private fun hideMemView() {
         memHandler.removeCallbacks(memTick)
