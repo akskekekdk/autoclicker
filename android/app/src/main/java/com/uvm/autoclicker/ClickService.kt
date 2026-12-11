@@ -138,6 +138,48 @@ class ClickService : AccessibilityService() {
     private var macroBtn: TextView? = null
     /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 보여주는 별도 오버레이 */
     private var scheduleView: TextView? = null
+    // 패널 아래에 항상 떠 있는 메모리 표시 (진단 표시와 별개, 터치 통과)
+    private var memView: TextView? = null
+    private val memHandler = Handler(Looper.getMainLooper())
+    private val memTick = object : Runnable {
+        override fun run() {
+            val v = memView ?: return
+            val rt = Runtime.getRuntime()
+            val txt = "메모리 ${(rt.totalMemory() - rt.freeMemory()) / 1048576}/${rt.maxMemory() / 1048576}MB"
+            if (v.text.toString() != txt) v.text = txt
+            positionMemView()
+            memHandler.postDelayed(this, 2000)
+        }
+    }
+    private fun positionMemView() {
+        val v = memView ?: return
+        val pn = panel ?: return
+        val p = v.layoutParams as? WindowManager.LayoutParams ?: return
+        val dm = resources.displayMetrics
+        val nx = panelParams.x.coerceIn(0, (dm.widthPixels - v.width).coerceAtLeast(0))
+        val ny = (panelParams.y + pn.height + dp(2)).coerceIn(0, (dm.heightPixels - v.height).coerceAtLeast(0))
+        if (nx == p.x && ny == p.y) return
+        p.x = nx; p.y = ny
+        try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
+    }
+    private fun showMemView() {
+        if (memView != null) return
+        val v = TextView(this).apply {
+            textSize = 10f
+            setTextColor(Color.parseColor("#B2FF59"))
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = GradientDrawable().apply { setColor(Color.parseColor("#B3000000")); cornerRadius = dp(6).toFloat() }
+        }
+        val lp = overlayParams(0, 0).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE }
+        try { wm.addView(v, lp) } catch (_: Exception) { return }
+        memView = v
+        memHandler.removeCallbacks(memTick); memHandler.post(memTick)
+    }
+    private fun hideMemView() {
+        memHandler.removeCallbacks(memTick)
+        memView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        memView = null
+    }
     private var scheduleParams: WindowManager.LayoutParams? = null
     /** 실행 중 각 포인트의 화면 좌표 */
     private var targets: List<FloatArray> = emptyList()
@@ -434,6 +476,7 @@ class ClickService : AccessibilityService() {
         scheduleView?.let { v -> try { wm.removeView(v) } catch (_: Exception) {} }
         scheduleView = null
         scheduleParams = null
+        hideMemView()
         panel?.let { wm.removeView(it) }
         panel = null
     }
@@ -617,7 +660,7 @@ class ClickService : AccessibilityService() {
 
         panelParams = overlayParams(0, resources.displayMetrics.heightPixels / 4)
         // 패널을 끌면 예약 목록 오버레이도 같이 따라오게 한다
-        makeDraggable(handle, expandedView, panelParams, onMove = { positionScheduleView() })
+        makeDraggable(handle, expandedView, panelParams, onMove = { positionScheduleView(); positionMemView() })
         applyPanelOrientation()
         wm.addView(expandedView, panelParams)
         panel = expandedView
@@ -631,6 +674,7 @@ class ClickService : AccessibilityService() {
         updateInfo()
         // 패널이 실제로 배치된 뒤 예약 목록 위치를 한 번 더 맞춘다
         expandedView.post { positionScheduleView() }
+        showMemView()
     }
 
     private fun togglePanelOrientation() {
@@ -1263,12 +1307,7 @@ class ClickService : AccessibilityService() {
             if (name.isEmpty()) "${config.points.size}개" else "${config.points.size}개\n$name"
         }
         // 1ms 연타처럼 묶음이 초당 수십~수백 번 돌 때, 같은 글자를 계속 다시 그리지 않도록 바뀔 때만 갱신한다
-        // 디버그 모드: 반복 수 아래에 현재/전체 메모리(MB)를 보여 준다
-        val shown = if (config.swipeDebug) {
-            val rt = Runtime.getRuntime()
-            "$newInfo\n${(rt.totalMemory() - rt.freeMemory()) / 1048576}/${rt.maxMemory() / 1048576}MB"
-        } else newInfo
-        if (infoText.text.toString() != shown) infoText.text = shown
+        if (infoText.text.toString() != newInfo) infoText.text = newInfo
     }
 
     // ---------------------------------------------------------- point edits
