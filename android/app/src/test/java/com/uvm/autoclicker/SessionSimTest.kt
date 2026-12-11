@@ -359,7 +359,7 @@ class SessionSimTest {
         listOf("B", "C").forEachIndexed { n, name ->
             Store.saveMacro(ctx, name, Config().apply {
                 points.add(ClickPoint(200 + n * 50, 200, delayMs = 1, tapDurationMs = 1))
-                points.add(ClickPoint(300, 300 + n * 50, delayMs = 2, repeatSec = 1))
+                points.add(ClickPoint(300, 300 + n * 50, delayMs = 1, repeatSec = 3, tapDurationMs = 1)) // 1ms 대기 + 1ms 누름을 시간 동안 반복
                 repeat = 1; tapDurationMs = 1
             })
         }
