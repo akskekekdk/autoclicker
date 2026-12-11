@@ -185,6 +185,7 @@ class ClickService : AccessibilityService() {
     // 메인 스레드가 굳었는지 별도 스레드에서 감시한다. 굳으면 어디서 막혔는지(스택)를 실행 기록에 남긴다.
     @Volatile private var pingAck = 0L
     @Volatile private var pingGen = 0
+    @Volatile private var lastGcAt = 0L
     private fun startPingThread() {
         val gen = ++pingGen
         Thread {
@@ -196,6 +197,16 @@ class ClickService : AccessibilityService() {
                     handler.post { pingAck = SystemClock.uptimeMillis() }
                     Thread.sleep(5000)
                     if (!running || gen != pingGen) break
+                    // 오래 연타하면 힙이 차올라 OOM 으로 죽는다: 높아지면 별도 스레드에서 정리하고 효과를 기록한다
+                    val rt = Runtime.getRuntime()
+                    val used = rt.totalMemory() - rt.freeMemory()
+                    val nowG = SystemClock.uptimeMillis()
+                    if (used > rt.maxMemory() * 6 / 10 && nowG - lastGcAt > 30_000L) {
+                        lastGcAt = nowG
+                        try { rt.gc(); System.runFinalization(); rt.gc() } catch (_: Throwable) {}
+                        val after = rt.totalMemory() - rt.freeMemory()
+                        runLog("🧹 메모리 정리: ${used / 1048576}MB → ${after / 1048576}MB (한도 ${rt.maxMemory() / 1048576}MB)")
+                    }
                     if (pingAck == 0L) {
                         stalledRounds++
                         if (stalledRounds == 1 || stalledRounds % 6 == 0) {

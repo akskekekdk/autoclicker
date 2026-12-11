@@ -313,4 +313,17 @@ class SessionSimTest {
         println("[SIM] anytouch state after start: " + state())
         expectCompletes("stopMode=ANY_TOUCH", 0, pump(totalMs = 10_000L + 40_000L))
     }
+
+    private fun usedMb(): Long { repeat(3) { System.gc(); Thread.sleep(50) }; val r = Runtime.getRuntime(); return (r.totalMemory() - r.freeMemory()) / 1048576 }
+
+    /** 오래 연타해도 힙이 계속 늘지 않는지(메모리 누수) 본다. */
+    @Test fun leak_longRun() {
+        setup(bStartSec = 100000, bRepeatSec = 0, aRepeats = 0)
+        val marks = mutableListOf<Long>()
+        pump(20_000, stopWhenNotRunning = false); marks.add(usedMb())
+        for (i in 1..6) { pump(60_000, stopWhenNotRunning = false); marks.add(usedMb()) }
+        println("[LEAK] used MB per minute: $marks")
+        val first = marks[1]; val last = marks.last()
+        assertTrue("heap grew $first -> $last MB: $marks", last - first < 8)
+    }
 }
