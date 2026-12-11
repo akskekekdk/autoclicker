@@ -265,6 +265,27 @@ class ClickService : AccessibilityService() {
             } catch (_: Throwable) {}
         }.apply { isDaemon = true; name = "uvm-ping" }.start()
     }
+    // 안드로이드 7(N)의 AccessibilityService 는 끝난 제스처의 콜백 정보(mGestureStatusCallbackInfos)를 지우지 않아
+    // 연타할수록 제스처·콜백이 계속 쌓여 메모리가 한도까지 차오른다. 끝난 것은 직접 지운다.
+    private val gcbField by lazy { runCatching { AccessibilityService::class.java.getDeclaredField("mGestureStatusCallbackInfos").apply { isAccessible = true } }.getOrNull() }
+    private val gseqField by lazy { runCatching { AccessibilityService::class.java.getDeclaredField("mGestureStatusCallbackSequence").apply { isAccessible = true } }.getOrNull() }
+    private val glockField by lazy { runCatching { AccessibilityService::class.java.getDeclaredField("mLock").apply { isAccessible = true } }.getOrNull() }
+    private var purgedTotal = 0L
+    private fun currentGestureSeq(): Int = try { gseqField?.getInt(this) ?: -1 } catch (_: Throwable) { -1 }
+    private fun purgeGestureCallbacks(upToSeq: Int) {
+        if (upToSeq < 0 || Build.VERSION.SDK_INT > 27) return
+        try {
+            val m = gcbField?.get(this) as? android.util.SparseArray<*> ?: return
+            val lock = glockField?.get(this) ?: return
+            synchronized(lock) {
+                var i = 0
+                while (i < m.size()) {
+                    if (m.keyAt(i) <= upToSeq) { m.removeAt(i); purgedTotal++ } else i++
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
     /** 메모리가 왜 느는지 보려는 상세 수치: 자바 힙 / 네이티브 / GC 횟수·시간 / 스레드 수 / 시스템이 붙잡은 제스처 콜백 수 / 화면 객체 수 */
     private fun memDetail(): String {
         val sb = StringBuilder()
@@ -280,7 +301,7 @@ class ClickService : AccessibilityService() {
             val f = AccessibilityService::class.java.getDeclaredField("mGestureStatusCallbackInfos")
             f.isAccessible = true
             val m = f.get(this) as? android.util.SparseArray<*>
-            sb.append("시스템대기콜백=${m?.size() ?: 0} ")
+            sb.append("시스템대기콜백=${m?.size() ?: 0}(정리 ${purgedTotal}) ")
         } catch (_: Throwable) { sb.append("시스템대기콜백=? ") }
         sb.append("마커=${markers.size} 감지층=${catchers.size} 진단줄=${diagLines.size} 예약포인트=${config.points.size}")
         return sb.toString()
@@ -2864,8 +2885,10 @@ class ClickService : AccessibilityService() {
         }
         // 시스템이 신호를 빠뜨리거나 취소가 생기기 시작하면(입력 처리가 밀리는 중) 잠시 숨 돌릴 틈을 둔다
         if (watchdogFires > 0 && SystemClock.uptimeMillis() - lastWatchdogAt < 120_000L) nextGap = nextGap.coerceAtLeast(30)
+        var gSeq = -1
         val callback = object : GestureResultCallback() {
             override fun onCompleted(g: GestureDescription?) {
+                purgeGestureCallbacks(gSeq)
                 if (!running) return
                 dispatchFailSince = 0L
                 doneCount++; consecCancel = 0; lastDoneAt = SystemClock.uptimeMillis()
@@ -2874,6 +2897,7 @@ class ClickService : AccessibilityService() {
             }
 
             override fun onCancelled(g: GestureDescription?) {
+                purgeGestureCallbacks(gSeq)
                 if (!running) return
                 cancelCount++; consecCancel++
                 if (consecCancel == 50) runLog("⚠ 제스처 취소 50번 연속 — 입력이 막혔을 수 있음 (간격을 늘려 재시도)")
@@ -2896,6 +2920,7 @@ class ClickService : AccessibilityService() {
             handler.postDelayed({ afterBatch() }, t.coerceAtLeast(16))
         } else {
             dispatchFailSince = 0L
+            gSeq = currentGestureSeq()
         }
         // 워치독: 장시간 연타 중 시스템이 콜백(onCompleted/onCancelled)을 빠뜨리면 체인이 조용히 멈춘다.
         // 예상 시간 + 여유가 지나도 다음 묶음이 안 나갔으면 직접 이어 보낸다.
