@@ -353,4 +353,34 @@ class SessionSimTest {
         it.points.add(ClickPoint(500, 500, delayMs = 1, scheduled = true, startSec = 1, intervalSec = 2, durationSec = 0))
     }
 
+
+    /** 예약 세션이 많고 매크로가 계속 바뀌는 상황(a→b→c→b…)에서 객체·화면 요소·힙이 쌓이지 않는지 본다. */
+    @Test fun leak_manySessionSwitches() {
+        listOf("B", "C").forEachIndexed { n, name ->
+            Store.saveMacro(ctx, name, Config().apply {
+                points.add(ClickPoint(200 + n * 50, 200, delayMs = 1, tapDurationMs = 1))
+                points.add(ClickPoint(300, 300 + n * 50, delayMs = 2, repeatSec = 1))
+                repeat = 1; tapDurationMs = 1
+            })
+        }
+        val sess = mutableListOf(RunSession(0, 0, ""))
+        for (k in 1..120) sess.add(RunSession(k * 4, 1, if (k % 2 == 0) "B" else "C"))
+        Store.save(ctx, Config().apply {
+            points.add(ClickPoint(100, 100, delayMs = 1)); points.add(ClickPoint(150, 150, delayMs = 1))
+            maxSpeed = true; tapDurationMs = 1; sessions = sess
+        })
+        svc = Robolectric.setupService(ClickService::class.java)
+        shadow = shadowOf(svc as AccessibilityService)
+        val m = ClickService::class.java.getDeclaredMethod("onServiceConnected"); m.isAccessible = true; m.invoke(svc)
+        call("start")
+        val marks = mutableListOf<Long>()
+        val views = mutableListOf<String>()
+        for (i in 1..8) {
+            pump(60_000, stopWhenNotRunning = false); marks.add(usedMb())
+            views.add("m${field<List<*>>("markers").size}/c${field<List<*>>("catchers").size}")
+        }
+        println("[LEAK3] sessions idx=${field<Int>("sessionIdx")} heap=$marks views=$views")
+        assertTrue("session switching leaks: $marks $views", marks.takeLast(3).average() - marks.take(3).average() < 8)
+        assertTrue("views grew: $views", views.toSet().size <= 3)
+    }
 }
