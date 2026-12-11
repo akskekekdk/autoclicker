@@ -103,7 +103,7 @@ data class Config(
     /** 예약/시작 대기 중 게임이 끊기지 않도록 이 간격(초)마다 1번 포인트를 한 번 터치. 0 = 끔 */
     var keepAliveSec: Int = 0,
     /** 실행 중 지금 누르는 포인트를 초록으로 강조 표시 (빠른 연타에서 깜빡여 보일 수 있음) */
-    var highlightRun: Boolean = true,
+    var highlightRun: Boolean = false,
     /** 최고 속도 모드: 속도 제한(묶음 사이 쉼)을 없앤다. 정지 버튼이 느려지니 볼륨 키로 정지 */
     var maxSpeed: Boolean = true,
     /** 밀기 진단: 밀기 제스처가 완료/취소/전송실패인지 토스트로 표시 (문제 원인 파악용) */
@@ -127,6 +127,8 @@ data class Config(
     var screenReal: Boolean = false,
     /** 패널 아래에 메모리 사용량 표시 (기본 꺼짐) */
     var showMemory: Boolean = false,
+    /** 포인트 강조(깜빡임)를 기본 꺼짐으로 한 번 바꿨는지 */
+    var highlightOffApplied: Boolean = false,
 )
 
 object Store {
@@ -150,6 +152,12 @@ object Store {
             cfg.defaultDelayMs = 1
             cfg.tapDurationMs = 1
             cfg.fastDefaultsApplied = true
+            save(ctx, cfg)
+        }
+        // 포인트 강조(깜빡임)는 기본 꺼짐: 기존 사용자도 한 번 끈다 (이후 직접 켜면 유지)
+        if (!cfg.highlightOffApplied) {
+            cfg.highlightRun = false
+            cfg.highlightOffApplied = true
             save(ctx, cfg)
         }
         // 동작 진단은 기본 꺼짐: 기존에 켜져 있던 사용자도 한 번 끈다
@@ -523,7 +531,7 @@ object Store {
                 }
             },
             o.optInt("keepAliveSec", 0).coerceAtLeast(0),
-            o.optBoolean("highlightRun", true),
+            o.optBoolean("highlightRun", false),
             o.optBoolean("maxSpeed", false),
             o.optBoolean("swipeDebug", false),
             o.optInt("maxRunSeconds", 0).coerceAtLeast(0),
@@ -534,6 +542,7 @@ object Store {
             o.optBoolean("splitDistinctTaps", false),
             screenReal = o.optBoolean("screenReal", false),
             showMemory = o.optBoolean("showMemory", false),
+            highlightOffApplied = o.optBoolean("highlightOffApplied", false),
         )
     }
 
@@ -579,5 +588,6 @@ object Store {
             .put("splitDistinctTaps", cfg.splitDistinctTaps)
             .put("screenReal", cfg.screenReal)
             .put("showMemory", cfg.showMemory)
+            .put("highlightOffApplied", cfg.highlightOffApplied)
     }
 }
