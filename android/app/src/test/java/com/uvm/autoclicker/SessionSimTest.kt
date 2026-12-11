@@ -383,4 +383,16 @@ class SessionSimTest {
         assertTrue("session switching leaks: $marks $views", marks.takeLast(3).average() - marks.take(3).average() < 8)
         assertTrue("views grew: $views", views.toSet().size <= 3)
     }
+
+    /** a(무한) 중 b가 1ms 대기·1ms 누름으로 30분 연타하는 전체 구간의 메모리·상태를 분 단위로 본다. */
+    @Test fun leak_b30minFull() {
+        setup(bStartSec = 10, bRepeatSec = 1800)
+        val marks = mutableListOf<Long>()
+        for (i in 1..33) {
+            pump(60_000, stopWhenNotRunning = false); marks.add(usedMb())
+            if (i == 1 || i == 15 || i == 28) println("[LEAK4] minute $i: ${state()}")
+        }
+        println("[LEAK4] heap per minute: $marks  running=${running()}")
+        assertTrue("heap leaks over 30min: $marks", marks.takeLast(6).average() - marks.take(6).average() < 8)
+    }
 }
