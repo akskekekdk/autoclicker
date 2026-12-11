@@ -326,4 +326,31 @@ class SessionSimTest {
         val first = marks[1]; val last = marks.last()
         assertTrue("heap grew $first -> $last MB: $marks", last - first < 8)
     }
+
+    /** 설정 조합별로 몇 분 돌려 힙이 계속 느는지 본다 (앱 코드 쪽 누수 점검). */
+    private fun leakCheck(name: String, aCfg: (Config) -> Unit) {
+        setup(bStartSec = 100000, bRepeatSec = 0, aRepeats = 0, aCfg = aCfg)
+        val marks = mutableListOf<Long>()
+        for (i in 1..8) { pump(60_000, stopWhenNotRunning = false); marks.add(usedMb()) }
+        // GC 시점에 따라 들쭉날쭉하므로 앞 3개와 뒤 3개의 평균을 비교한다
+        val head = marks.take(3).average(); val tail = marks.takeLast(3).average()
+        println("[LEAK2] $name: $marks (평균 ${"%.1f".format(head)} -> ${"%.1f".format(tail)})")
+        assertTrue("$name leaks: $marks", tail - head < 8)
+    }
+    @Test fun leak_highlightAndDebug() = leakCheck("highlight+debug") { it.highlightRun = true; it.swipeDebug = true }
+    @Test fun leak_swipesAndBack() = leakCheck("swipes") {
+        it.points.add(ClickPoint(300, 600, delayMs = 1, action = Action.SWIPE_UP))
+        it.points.add(ClickPoint(300, 600, delayMs = 1, action = Action.SWIPE_LEFT))
+        it.swipeDebug = true
+    }
+    @Test fun leak_randomChance() = leakCheck("random+chance") {
+        it.points.forEach { p -> p.randomPercent = 30; p.chance = 70 }
+        it.points.add(ClickPoint(400, 400, delayMs = 3, taps = 3))
+    }
+    @Test fun leak_splitAndNormalSpeed() = leakCheck("split+normal") { it.splitDistinctTaps = true; it.maxSpeed = false }
+    @Test fun leak_keepAliveAndSchedule() = leakCheck("keepalive+scheduled") {
+        it.keepAliveSec = 3
+        it.points.add(ClickPoint(500, 500, delayMs = 1, scheduled = true, startSec = 1, intervalSec = 2, durationSec = 0))
+    }
+
 }
