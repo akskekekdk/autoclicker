@@ -205,7 +205,7 @@ class ClickService : AccessibilityService() {
                         lastGcAt = nowG
                         try { rt.gc(); System.runFinalization(); rt.gc() } catch (_: Throwable) {}
                         val after = rt.totalMemory() - rt.freeMemory()
-                        runLog("🧹 메모리 정리: ${used / 1048576}MB → ${after / 1048576}MB (한도 ${rt.maxMemory() / 1048576}MB)")
+                        runLog("🧹 메모리 정리: ${used / 1048576}MB → ${after / 1048576}MB (한도 ${rt.maxMemory() / 1048576}MB) ${memDetail()}")
                     }
                     if (pingAck == 0L) {
                         stalledRounds++
@@ -223,6 +223,26 @@ class ClickService : AccessibilityService() {
             } catch (_: Throwable) {}
         }.apply { isDaemon = true; name = "uvm-ping" }.start()
     }
+    /** 메모리가 왜 느는지 보려는 상세 수치: 자바 힙 / 네이티브 / GC 횟수·시간 / 스레드 수 / 시스템이 붙잡은 제스처 콜백 수 / 화면 객체 수 */
+    private fun memDetail(): String {
+        val sb = StringBuilder()
+        try { sb.append("네이티브=${android.os.Debug.getNativeHeapAllocatedSize() / 1048576}MB ") } catch (_: Throwable) {}
+        try {
+            val gcCount = android.os.Debug.getRuntimeStat("art.gc.gc-count")
+            val gcMs = android.os.Debug.getRuntimeStat("art.gc.gc-time")
+            val blocking = android.os.Debug.getRuntimeStat("art.gc.blocking-gc-count")
+            sb.append("GC=${gcCount}회/${gcMs}ms(블로킹${blocking}) ")
+        } catch (_: Throwable) {}
+        try { sb.append("스레드=${Thread.getAllStackTraces().size} ") } catch (_: Throwable) {}
+        try {
+            val f = AccessibilityService::class.java.getDeclaredField("mGestureStatusCallbackInfos")
+            f.isAccessible = true
+            val m = f.get(this) as? android.util.SparseArray<*>
+            sb.append("시스템대기콜백=${m?.size() ?: 0} ")
+        } catch (_: Throwable) { sb.append("시스템대기콜백=? ") }
+        sb.append("마커=${markers.size} 감지층=${catchers.size} 진단줄=${diagLines.size} 예약포인트=${config.points.size}")
+        return sb.toString()
+    }
     private val heartbeat = object : Runnable {
         override fun run() {
             if (!running) return
@@ -232,6 +252,7 @@ class ClickService : AccessibilityService() {
             val rt = Runtime.getRuntime()
             val memMb = (rt.totalMemory() - rt.freeMemory()) / 1048576
             runLog("♥ ${min}분 메모리=${memMb}/${rt.maxMemory() / 1048576}MB 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
+            runLog("   └ ${memDetail()}")
             updateInfo()
             handler.postDelayed(this, HEARTBEAT_MS)
         }
