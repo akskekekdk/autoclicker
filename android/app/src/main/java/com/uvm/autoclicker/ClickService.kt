@@ -323,7 +323,7 @@ class ClickService : AccessibilityService() {
             val ago = if (lastDoneAt == 0L) -1 else (now - lastDoneAt) / 1000
             val rt = Runtime.getRuntime()
             val memMb = (rt.totalMemory() - rt.freeMemory()) / 1048576
-            runLog("♥ ${min}분 메모리=${memMb}/${rt.maxMemory() / 1048576}MB 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
+            runLog("⏱ ${min}분 메모리=${memMb}/${rt.maxMemory() / 1048576}MB 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
             runLog("   └ ${memDetail()}")
             updateInfo()
             handler.postDelayed(this, HEARTBEAT_MS)
