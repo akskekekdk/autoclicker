@@ -2033,8 +2033,11 @@ class ClickService : AccessibilityService() {
             applyResequence()
             seqBtn?.text = buttonText("🔢", "순서")
         }
-        if (config.points.isEmpty()) {
-            Toast.makeText(this, "＋ 버튼으로 터치할 위치를 먼저 추가하세요", Toast.LENGTH_SHORT).show()
+        // 현재 매크로에 포인트가 없어도, 예약 세션이 저장된 다른 매크로를 불러오게 돼 있으면 실행할 수 있다
+        val saved = Store.macroNames(this)
+        val sessionsHaveMacro = config.sessions.any { it.macro.isNotEmpty() && it.macro in saved }
+        if (config.points.isEmpty() && !sessionsHaveMacro) {
+            Toast.makeText(this, "＋ 버튼으로 터치할 위치를 먼저 추가하거나, 예약에 저장된 매크로를 지정하세요", Toast.LENGTH_SHORT).show()
             return
         }
         running = true
