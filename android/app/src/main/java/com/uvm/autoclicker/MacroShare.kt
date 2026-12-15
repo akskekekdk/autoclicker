@@ -91,6 +91,12 @@ object MacroShare {
 
     /** 백그라운드 스레드에서 호출. 매크로 코드를 서버에 올리고 6자리 번호를 받는다. 실패하면 null. */
     fun upload(ctx: Context, code: String): String? {
+        val r = uploadImpl(ctx, code)
+        Store.appendRunLog(ctx, "🌐 매크로 번호 업로드 " + if (r != null) "성공" else "실패(응답 코드 $lastStatus)")
+        return r
+    }
+
+    private fun uploadImpl(ctx: Context, code: String): String? {
         if (!serverReady) return null
         lastStatus = 0
         return try {
@@ -116,6 +122,12 @@ object MacroShare {
 
     /** 백그라운드 스레드에서 호출. 6자리 번호로 받기: 번호 서버 → 저장소(macros/) 순서로 찾는다. */
     fun fetch(ctx: Context, number: String): String? {
+        val r = fetchImpl(ctx, number)
+        Store.appendRunLog(ctx, "🌐 매크로 번호 받기 " + if (r != null) "성공" else "실패(응답 코드 $lastStatus)")
+        return r
+    }
+
+    private fun fetchImpl(ctx: Context, number: String): String? {
         if (!isNumber(number)) return null
         val n = number.trim()
         if (serverReady) {

@@ -46,7 +46,9 @@ object License {
             conn.setRequestProperty("Cache-Control", "no-cache")
             conn.setRequestProperty("Pragma", "no-cache")
             if (conn.responseCode != 200) {
+                val code = conn.responseCode
                 conn.disconnect()
+                Store.appendRunLog(ctx, "🌐 승인 확인 실패: 서버 응답 코드 $code")
                 return null
             }
             val text = conn.inputStream.bufferedReader().use { it.readText() }
@@ -54,8 +56,10 @@ object License {
             val id = deviceId(ctx)
             val approved = id != "unknown" && id.isNotBlank() && text.contains("\"$id\"")
             prefs(ctx).edit().putBoolean(KEY_APPROVED, approved).putBoolean(KEY_CHECKED, true).apply()
+            Store.appendRunLog(ctx, "🌐 승인 확인 성공: ${if (approved) "승인됨" else "미승인"}")
             approved
         } catch (e: Exception) {
+            Store.appendRunLog(ctx, "🌐 승인 확인 실패(인터넷 연결?): ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }

@@ -232,6 +232,8 @@ class ClickService : AccessibilityService() {
     private var consecCancel = 0
     private var lastDoneAt = 0L
     private var lastStopReason = "버튼/기타"
+    private var hbCount = 0
+    private var lastHbCancel = 0L
     private fun runLog(msg: String) = Store.appendRunLog(this, msg)
     // 메인 스레드가 굳었는지 별도 스레드에서 감시한다. 굳으면 어디서 막혔는지(스택)를 실행 기록에 남긴다.
     @Volatile private var pingAck = 0L
@@ -320,7 +322,13 @@ class ClickService : AccessibilityService() {
             if (!running) return
             val now = SystemClock.uptimeMillis()
             val min = (now - runStartedAt) / 60_000
-            val ago = if (lastDoneAt == 0L) -1 else (now - lastDoneAt) / 1000
+            val ago: Long = if (lastDoneAt == 0L) -1L else (now - lastDoneAt) / 1000
+            Store.setLastAlive(this@ClickService)
+            hbCount++
+            // 로그가 하트비트로 가득 차 중요한 연결/끊김 기록이 밀려나지 않게: 처음 10분은 30초마다, 이후는 2.5분마다(이상 징후가 있으면 매번)
+            val quiet = hbCount > 20 && hbCount % 5 != 0 && ago in 0L..3L && cancelCount == lastHbCancel
+            lastHbCancel = cancelCount
+            if (quiet) { handler.postDelayed(this, HEARTBEAT_MS); return }
             val rt = Runtime.getRuntime()
             val memMb = (rt.totalMemory() - rt.freeMemory()) / 1048576
             runLog("⏱ ${min}분 메모리=${memMb}/${rt.maxMemory() / 1048576}MB 보냄=$sentCount 완료=$doneCount 취소=$cancelCount 마지막완료=${ago}초전 워치독=$watchdogFires")
@@ -374,6 +382,7 @@ class ClickService : AccessibilityService() {
             try {
                 val sw = java.io.StringWriter()
                 e.printStackTrace(java.io.PrintWriter(sw))
+                Store.appendRunLog(appCtx, "💥 앱 비정상 종료: ${e.javaClass.simpleName}: ${e.message}")
                 Store.recordCrash(appCtx, "비정상 종료\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw")
             } catch (_: Throwable) {}
             prev?.uncaughtException(thread, e)
@@ -383,6 +392,16 @@ class ClickService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         installCrashRecorder()
+        try {
+            val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Throwable) { "?" }
+            if (Store.wasRunning(this)) {
+                val la = Store.lastAlive(this)
+                val laTxt = if (la > 0) java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(la)) else "알 수 없음"
+                Store.appendRunLog(this, "⚠ 이전 실행이 정상 정지 없이 끊김(앱 강제종료·메모리 부족·재부팅·시스템 정리 의심). 마지막 생존 신호: $laTxt")
+                Store.markRunning(this, false)
+            }
+            Store.appendRunLog(this, "🔌 접근성 서비스 연결됨 (앱 v$ver, 안드로이드 ${Build.VERSION.RELEASE}/SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL}, pid ${android.os.Process.myPid()})")
+        } catch (_: Throwable) {}
         // 접근성 켤 때 어디서든 예외가 나면 서비스가 죽어 접근성이 자동으로 꺼진다.
         // 오류를 기록해 설정 화면에서 읽을 수 있게 하고, 서비스는 살려 둔다(진단용).
         try {
@@ -465,6 +484,7 @@ class ClickService : AccessibilityService() {
     override fun onInterrupt() {
         val wasRunning = running
         lastStopReason = "시스템이 접근성 서비스를 중단(onInterrupt)"
+        Store.appendRunLog(this, "🔌 시스템이 접근성 서비스를 일시 중단(onInterrupt, 실행 중=$wasRunning)")
         stop()
         if (wasRunning) Toast.makeText(this, "시스템이 접근성 서비스를 중단시켜 정지했습니다", Toast.LENGTH_LONG).show()
     }
@@ -482,7 +502,13 @@ class ClickService : AccessibilityService() {
         return false
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        Store.appendRunLog(this, "🔌 접근성 서비스 연결 해제됨(onUnbind) — 접근성이 꺼졌거나 시스템이 끊음")
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
+        Store.appendRunLog(this, "🔌 접근성 서비스 종료(onDestroy)")
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(volumeReceiver) } catch (_: Exception) {}
         hideRunNotification()
@@ -2049,6 +2075,8 @@ class ClickService : AccessibilityService() {
         lastBreatheAt = runStartedAt
         sentCount = 0; doneCount = 0; cancelCount = 0; consecCancel = 0; lastDoneAt = 0L
         lastStopReason = "버튼/기타"
+        hbCount = 0; lastHbCancel = 0L
+        Store.markRunning(this, true); Store.setLastAlive(this)
         runLog("▶ 시작 (포인트 ${config.points.size}개, 최고속도=${config.maxSpeed})")
         handler.removeCallbacks(heartbeat); handler.postDelayed(heartbeat, HEARTBEAT_MS)
         startPingThread()
@@ -2438,6 +2466,7 @@ class ClickService : AccessibilityService() {
     fun stop() {
         if (!running) return
         runLog("■ 정지: $lastStopReason (실행 ${(SystemClock.uptimeMillis() - runStartedAt) / 60_000}분, 보냄=$sentCount 완료=$doneCount 취소=$cancelCount)")
+        Store.markRunning(this, false)
         running = false
         removeDiag() // 정지하면 진단 상자도 없앤다
         hideRunNotification()
@@ -2923,7 +2952,7 @@ class ClickService : AccessibilityService() {
         if (!dispatchGesture(builder.build(), callback, handler)) {
             // false = 접근성 서비스 연결이 끊긴 상태. 예전에는 이걸 무시하고 계속 돌아 '켜져 있는데 클릭이 전혀 안 되는' 멈춤이 됐다.
             val nowF = SystemClock.uptimeMillis()
-            if (dispatchFailSince == 0L) dispatchFailSince = nowF
+            if (dispatchFailSince == 0L) { dispatchFailSince = nowF; runLog("🔌 제스처 전송 실패 시작 (dispatchGesture=false, 접근성 연결 이상 의심)") }
             if (nowF - dispatchFailSince > DISPATCH_FAIL_LIMIT_MS) {
                 onGestureLinkLost()
                 return
@@ -2931,6 +2960,7 @@ class ClickService : AccessibilityService() {
             if (batchHasSwipe && config.swipeDebug) swipeToast("밀기 전송 실패")
             handler.postDelayed({ afterBatch() }, t.coerceAtLeast(16))
         } else {
+            if (dispatchFailSince != 0L) runLog("🔌 제스처 전송 복구됨 (${(SystemClock.uptimeMillis() - dispatchFailSince) / 1000}초간 실패)")
             dispatchFailSince = 0L
             gSeq = currentGestureSeq()
         }

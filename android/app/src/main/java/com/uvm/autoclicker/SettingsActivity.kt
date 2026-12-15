@@ -117,7 +117,7 @@ class SettingsActivity : Activity() {
 
         // 실행 기록 — 멈췄을 때 마지막 줄들을 보면 언제·왜 멈췄는지 알 수 있다
         Store.runLog(this)?.let { log ->
-            card("📋 실행 기록 (멈췄을 때 복사해 보내주세요)").apply {
+            card("📋 실행·연결 기록 (문제가 생기면 복사해 보내주세요)").apply {
                 addView(TextView(this@SettingsActivity).apply {
                     text = log
                     textSize = 11f

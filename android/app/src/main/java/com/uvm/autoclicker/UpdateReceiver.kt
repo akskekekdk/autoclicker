@@ -20,6 +20,7 @@ class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val app = context.applicationContext
+        Store.appendRunLog(app, "📦 앱이 업데이트(덮어 설치)됨 — 접근성이 꺼졌는지 확인합니다")
         val pending = goAsync()
         Thread {
             try {

@@ -416,13 +416,15 @@ object Store {
     // ------------------------------------------------------------- 실행 기록(멈춤 원인 확인용)
     // 세션 전환·워치독·정지 이유·30초마다의 생존 신호를 최근 60줄만 남겨 설정 화면에서 볼 수 있게 한다.
     private const val RUNLOG_KEY = "run_log"
-    private const val RUNLOG_MAX_LINES = 60
+    private const val RUNLOG_MAX_LINES = 600
+    private const val FLAG_RUNNING = "was_running"
+    private const val KEY_LAST_ALIVE = "last_alive_ms"
     private val runLogLock = Any()
 
     fun appendRunLog(ctx: Context, msg: String) {
         try {
             synchronized(runLogLock) {
-                val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                val t = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
                 val lines = (prefs(ctx).getString(RUNLOG_KEY, "") ?: "").split('\n').filter { it.isNotBlank() }.toMutableList()
                 lines.add("$t $msg")
                 while (lines.size > RUNLOG_MAX_LINES) lines.removeAt(0)
@@ -430,6 +432,16 @@ object Store {
             }
         } catch (_: Exception) {}
     }
+
+    /** 실행 중 표시: 서비스가 정상 정지 없이 사라졌는지(앱 강제종료·메모리 부족·재부팅 등) 다음 연결 때 알아내는 용도 */
+    fun markRunning(ctx: Context, on: Boolean) {
+        try { prefs(ctx).edit().putBoolean(FLAG_RUNNING, on).apply() } catch (_: Exception) {}
+    }
+    fun wasRunning(ctx: Context): Boolean = prefs(ctx).getBoolean(FLAG_RUNNING, false)
+    fun setLastAlive(ctx: Context) {
+        try { prefs(ctx).edit().putLong(KEY_LAST_ALIVE, System.currentTimeMillis()).apply() } catch (_: Exception) {}
+    }
+    fun lastAlive(ctx: Context): Long = prefs(ctx).getLong(KEY_LAST_ALIVE, 0L)
 
     fun runLog(ctx: Context): String? = prefs(ctx).getString(RUNLOG_KEY, null)?.takeIf { it.isNotBlank() }
 
