@@ -127,6 +127,8 @@ data class Config(
     var screenReal: Boolean = false,
     /** 패널 아래에 메모리 사용량 표시 (기본 꺼짐) */
     var showMemory: Boolean = false,
+    /** 클릭 위치 흔들기: 포인트 안쪽에서 매번 조금씩 다른 위치를 누른다 (기본 켜짐) */
+    var tapJitter: Boolean = true,
     /** 포인트 강조(깜빡임)를 기본 꺼짐으로 한 번 바꿨는지 */
     var highlightOffApplied: Boolean = false,
 )
@@ -554,6 +556,7 @@ object Store {
             o.optBoolean("splitDistinctTaps", false),
             screenReal = o.optBoolean("screenReal", false),
             showMemory = o.optBoolean("showMemory", false),
+            tapJitter = o.optBoolean("tapJitter", true),
             highlightOffApplied = o.optBoolean("highlightOffApplied", false),
         )
     }
@@ -600,6 +603,7 @@ object Store {
             .put("splitDistinctTaps", cfg.splitDistinctTaps)
             .put("screenReal", cfg.screenReal)
             .put("showMemory", cfg.showMemory)
+            .put("tapJitter", cfg.tapJitter)
             .put("highlightOffApplied", cfg.highlightOffApplied)
     }
 }

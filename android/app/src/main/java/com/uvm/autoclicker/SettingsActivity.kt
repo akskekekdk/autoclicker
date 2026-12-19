@@ -60,6 +60,7 @@ class SettingsActivity : Activity() {
     private lateinit var maxSpeedCheck: CheckBox
     private lateinit var swipeDebugCheck: CheckBox
     private lateinit var showMemoryCheck: CheckBox
+    private lateinit var tapJitterCheck: CheckBox
     private lateinit var splitTapsCheck: CheckBox
     private lateinit var tapDurationEdit: EditText
     private val delayEdits = mutableListOf<EditText>()
@@ -242,6 +243,8 @@ class SettingsActivity : Activity() {
             addView(swipeDebugCheck)
             showMemoryCheck = CheckBox(this@SettingsActivity).apply { text = "메모리 표시 (패널 아래에 현재/전체 메모리 MB)" }
             addView(showMemoryCheck)
+            tapJitterCheck = CheckBox(this@SettingsActivity).apply { text = "클릭 위치 흔들기 (포인트 안쪽에서 매번 조금씩 다른 위치를 누름)" }
+            addView(tapJitterCheck)
             addView(hint("실행 중 볼륨 버튼(또는 볼륨 변경)으로 언제든 정지할 수 있습니다. '동작 진단 표시'를 켜면 어떤 포인트가 실제로 실행되는지 번호가 뜨고, 밀기(스크롤)는 완료/취소/실패가 뜹니다. 특정 포인트가 안 눌리는 원인을 찾을 때 켜세요."))
         }
 
@@ -380,6 +383,7 @@ class SettingsActivity : Activity() {
         maxSpeedCheck.isChecked = config.maxSpeed
         swipeDebugCheck.isChecked = config.swipeDebug
         showMemoryCheck.isChecked = config.showMemory
+        tapJitterCheck.isChecked = config.tapJitter
         splitTapsCheck.isChecked = config.splitDistinctTaps
         tapDurationEdit.setText(config.tapDurationMs.toString())
         renderPoints()
@@ -576,6 +580,7 @@ class SettingsActivity : Activity() {
         latest.maxSpeed = maxSpeedCheck.isChecked
         latest.swipeDebug = swipeDebugCheck.isChecked
         latest.showMemory = showMemoryCheck.isChecked
+        latest.tapJitter = tapJitterCheck.isChecked
         latest.splitDistinctTaps = splitTapsCheck.isChecked
         latest.tapDurationMs = tapDuration
         Store.save(this, latest)

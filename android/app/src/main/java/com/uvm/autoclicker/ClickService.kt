@@ -58,7 +58,7 @@ class ClickService : AccessibilityService() {
 
         @Volatile private var crashRecorderInstalled = false
 
-        private const val MARKER_DP = 48
+        private const val MARKER_DP = 32
         private const val NOTIF_CHANNEL = "autoclicker_run"
         private const val NOTIF_ID = 1001
         private const val ACTION_STOP = "com.uvm.autoclicker.STOP"
@@ -192,6 +192,34 @@ class ClickService : AccessibilityService() {
     private var scheduleParams: WindowManager.LayoutParams? = null
     /** 실행 중 각 포인트의 화면 좌표 */
     private var targets: List<FloatArray> = emptyList()
+    // 포인트마다 직전에 누른 흔들린 위치 (같은 지점을 연속으로 누르지 않게 비교용)
+    private var jitLast = FloatArray(0)
+
+    /**
+     * 클릭 위치 흔들기: 포인트(마커) 안쪽의 원 안에서 매번 조금씩 다른 위치를 누른다.
+     * 직전과 거의 같은 지점(1.5px 이내)이 나오면 다시 뽑는다. 꺼져 있으면 원래 좌표 그대로.
+     */
+    private fun jitterTarget(pi: Int, base: FloatArray): FloatArray {
+        if (!config.tapJitter) return base
+        val r = markerPx * 0.3f
+        if (r < 1f) return base
+        if (jitLast.size < (pi + 1) * 2) jitLast = jitLast.copyOf((pi + 1) * 2)
+        val dm = resources.displayMetrics
+        var x = base[0]
+        var y = base[1]
+        for (attempt in 0 until 4) {
+            val ang = Random.nextFloat() * (2f * Math.PI.toFloat())
+            val rad = Math.sqrt(Random.nextFloat().toDouble()).toFloat() * r
+            x = (base[0] + Math.cos(ang.toDouble()).toFloat() * rad).coerceIn(1f, dm.widthPixels - 1f)
+            y = (base[1] + Math.sin(ang.toDouble()).toFloat() * rad).coerceIn(1f, dm.heightPixels - 1f)
+            val dx = x - jitLast[pi * 2]
+            val dy = y - jitLast[pi * 2 + 1]
+            if (dx * dx + dy * dy >= 2.25f) break
+        }
+        jitLast[pi * 2] = x
+        jitLast[pi * 2 + 1] = y
+        return floatArrayOf(x, y)
+    }
     private var stoppedByTouchAt = 0L
     private var stoppedAt = 0L
     /** 실행 시간 제한이 있을 때 정지할 시각 (uptime 기준), 없으면 0 */
@@ -937,7 +965,7 @@ class ClickService : AccessibilityService() {
     private fun createMarker(index: Int, label: String, point: ClickPoint): Marker {
         val view = TextView(this).apply {
             text = markerText(label, point)
-            textSize = 15f
+            textSize = 11f
             setLineSpacing(0f, 0.85f)
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -2749,7 +2777,7 @@ class ClickService : AccessibilityService() {
             // 밀기(스크롤)는 앞의 터치와 섞이면 안 먹힐 수 있어, 단독 묶음으로 보낸다.
             // 또 바로 앞 동작 직후엔 화면이 안 정리돼 첫 밀기가 묻히므로, 밀기 앞에 여유를 둔다.
             if (point0.action != Action.TAP && strokes > 0) { swipeLead = SWIPE_LEAD_MS; break }
-            val p = targets[pi]
+            val p = jitterTarget(pi, targets[pi])
             val point = config.points[pi]
             val path = Path().apply { moveTo(p[0], p[1]) }
             var destX = p[0]
