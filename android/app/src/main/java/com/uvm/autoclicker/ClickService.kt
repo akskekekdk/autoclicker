@@ -1145,7 +1145,7 @@ class ClickService : AccessibilityService() {
             addView(repeatSecInput)
             addView(label("실행 확률 (%, 100 = 항상)"))
             addView(chanceInput)
-            addView(label("랜덤 딜레이 ±% (0 = 끔. 예: 30이면 대기 100ms가 70~130ms로 매번 달라짐)"))
+            addView(label("랜덤 딜레이 ±% (0 = 끔. 누른 뒤 대기시간과 누르는 시간 둘 다 적용. 예: 30이면 100ms가 70~130ms로 매번 달라짐)"))
             addView(randomInput)
             addView(label("누르는 시간 (ms, 0 = 전체 설정값 사용. 이 포인트만 따로 지정)"))
             addView(tapDurInput)
@@ -2786,7 +2786,8 @@ class ClickService : AccessibilityService() {
             // 지정하지 않았으면(0) 전체 설정값(tapMs)을 따른다.
             val pointTapMs = if (point.tapDurationMs > 0) point.tapDurationMs else tapMs
             val duration = when (point.action) {
-                Action.TAP -> pointTapMs
+                // 랜덤 딜레이(randomPercent)는 누른 뒤 대기시간뿐 아니라 누르는 시간에도 적용한다 (최소 1ms)
+                Action.TAP -> jitter(pointTapMs, point.randomPercent).coerceAtLeast(1L)
                 Action.BACK -> pointTapMs // 뒤로가기는 제스처가 아니므로 짧게 잡는다
                 else -> {
                     // 밀기: 시작점에서 정한 방향으로 이동 (화면 밖으로 나가지 않게 제한)
