@@ -9,6 +9,7 @@ const DEFAULT_ALLOWED = new Set([
   "fe9a48b2bf8e95c9",
   "274c26728bb3f437",
   "afaae1595ec32345",
+  "ebbca103673817fd",
 ]);
 const TTL_SEC = 7 * 24 * 3600;
 const MAX_BYTES = 512 * 1024;
