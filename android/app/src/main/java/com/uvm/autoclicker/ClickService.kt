@@ -1476,26 +1476,47 @@ class ClickService : AccessibilityService() {
         }
 
         var dialog: AlertDialog? = null
-        val order = Ui.text(c, "", 13f, Ui.SUB)
+        val order = Ui.numberField(c, index + 1)
         fun title() {
             val at = config.points.indexOfFirst { it === point }
             dialog?.setTitle("${at + 1}번 포인트")
-            order.text = "순서 ${at + 1} / ${config.points.size}"
+            order.setText("${at + 1}")
         }
-        fun moveBy(d: Int) {
+        /** 이 포인트를 to(0부터)번째로 한 번에 옮긴다. 사이에 있던 포인트들은 한 칸씩 밀린다. */
+        fun moveTo(to: Int) {
             val at = config.points.indexOfFirst { it === point }
-            if (running || at < 0 || at + d !in config.points.indices) return
-            Store.movePoint(config.points, at, at + d)
+            val t = to.coerceIn(0, config.points.lastIndex)
+            if (running || at < 0 || at == t) { title(); return }
+            Store.movePoint(config.points, at, t)
             saveConfig()
             rebuildMarkers()
+            // 새로 만든 원은 이 창 위로 올라와 버튼을 가리므로, 창을 닫을 때까지 숨겨 둔다
+            markers.forEach { it.view.visibility = View.GONE }
             title()
         }
-        val orderRow = Ui.row(c).apply {
-            fun lp(w: Float) = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, w).apply { leftMargin = dp(6) }
-            addView(order, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f))
-            addView(Ui.button(c, "앞으로") { moveBy(-1) }, lp(1f))
-            addView(Ui.button(c, "뒤로") { moveBy(1) }, lp(1f))
-            addView(Ui.button(c, "삭제", 2) {
+        fun moveBy(d: Int) = moveTo(config.points.indexOfFirst { it === point } + d)
+        /** 순서 칸에 적은 번호 (0부터). 범위를 벗어나면 null */
+        fun wanted() = order.text.toString().toIntOrNull()?.minus(1)?.takeIf { it in config.points.indices }
+        val badOrder = "순서는 1~${config.points.size}번으로 입력하세요"
+        fun moveToWanted() {
+            val from = config.points.indexOfFirst { it === point }
+            val to = wanted() ?: run { Toast.makeText(this, badOrder, Toast.LENGTH_LONG).show(); return }
+            moveTo(to)
+            if (from != to) Toast.makeText(this, "${from + 1}번을 ${to + 1}번으로 옮겼습니다", Toast.LENGTH_SHORT).show()
+        }
+        order.setOnEditorActionListener { _, _, _ -> moveToWanted(); true }
+        val orderRow = Ui.column(c).apply {
+            if (config.points.size > 1) {
+                addView(Ui.row(c).apply {
+                    setPadding(0, dp(8), 0, 0)
+                    addView(Ui.text(c, "순서 (1~${config.points.size})", 14f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(order, LinearLayout.LayoutParams(dp(70), LinearLayout.LayoutParams.WRAP_CONTENT))
+                    addView(Ui.text(c, "번으로", 13f, Ui.SUB).apply { setPadding(dp(6), 0, dp(8), 0) })
+                    addView(Ui.button(c, "이동") { moveToWanted() }, LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.WRAP_CONTENT))
+                })
+                addView(Ui.quickRow(c, listOf("맨 앞" to { moveTo(0) }, "앞으로" to { moveBy(-1) }, "뒤로" to { moveBy(1) }, "맨 뒤" to { moveTo(config.points.lastIndex) })), Ui.wide(dp(6)))
+            }
+            addView(Ui.button(c, "이 포인트 삭제", 2) {
                 val at = config.points.indexOfFirst { it === point }
                 if (!running && at >= 0) {
                     pushDeleted(Store.removePoint(config.points, at))
@@ -1504,7 +1525,7 @@ class ClickService : AccessibilityService() {
                     Toast.makeText(this@ClickService, "삭제했습니다 (더보기 → 되돌리기로 복구)", Toast.LENGTH_SHORT).show()
                 }
                 dialog?.dismiss()
-            }, lp(1f))
+            }, Ui.wide(dp(8)))
         }
         // 자주 바꾸는 것부터: 대기 → 횟수 → 동작 → 반복 구간 → 순서 → 고급
         val inLoop = Loops.spans(config.points).lastOrNull { index in it.from..it.to }
@@ -1543,6 +1564,7 @@ class ClickService : AccessibilityService() {
                 vRepeat == null || vRepeat < 0 -> "'이 시간 동안 반복'은 0 이상으로 입력하세요"
                 vDist == null || vDist < 10 -> "'밀기 거리'는 10 이상으로 입력하세요"
                 vSwipe == null || vSwipe !in 50..59_000 -> "'밀기 시간'은 50~59000으로 입력하세요"
+                config.points.size > 1 && wanted() == null -> badOrder
                 st == null || iv == null || du == null -> "예약 시간은 0 이상의 숫자로 입력하세요"
                 else -> {
                     point.action = action
@@ -1560,6 +1582,10 @@ class ClickService : AccessibilityService() {
                     point.startSec = st
                     point.intervalSec = iv
                     point.durationSec = du
+                    // 번호만 적고 '이동'을 안 눌렀어도 저장할 때 옮긴다
+                    val at = config.points.indexOfFirst { it === point }
+                    val to = wanted()
+                    if (at >= 0 && to != null && to != at) Store.movePoint(config.points, at, to)
                     saveConfig()
                     rebuildMarkers()
                     null
@@ -1578,6 +1604,7 @@ class ClickService : AccessibilityService() {
             }
         } else null
         dialog = showForm("${index + 1}번 포인트", box, neutral = next) { trySave() }
+        dialog.setOnDismissListener { if (panel != null) applyMarkerVisibility() }
         title()
     }
 
