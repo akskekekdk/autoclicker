@@ -728,10 +728,9 @@ class SettingsActivity : Activity() {
             val existing = Store.macroNames(this)
             var cand = base; var k = 2
             while (cand in existing) { cand = "$base ($k)"; k++ }
-            // 보낸 기기의 화면 크기 기준 좌표를 이 기기 화면에 맞게 변환한 뒤 저장한다
-            Store.scaleToCurrent(this, parsed.config)
+            // 보낸 기기의 화면 기록을 그대로 저장한다. 불러올 때 게임 화면에 맞춰 바뀐다
             Store.saveMacro(this, cand, parsed.config)
-            Toast.makeText(this, "'$cand' 가져왔습니다\n" + Store.lastScaleInfo, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "'$cand' 가져왔습니다. 불러올 때 화면에 맞게 바뀝니다", Toast.LENGTH_LONG).show()
         }
     }
 

@@ -131,7 +131,16 @@ data class Config(
     var dimWhileWaiting: Boolean = false,
     /** 앱이 갑자기 죽었다가 다시 켜지면 남은 예약을 이어서 실행할지 */
     var autoResume: Boolean = true,
-)
+) {
+    /** 포인트 좌표의 기준 화면. null = 예전 기록이라 screenW/H/screenReal 로 짐작해야 함 */
+    var spec: ScreenSpec? = null
+    var source: PointSource? = null
+
+    fun stamp(now: ScreenSpec) {
+        spec = now
+        screenW = now.w; screenH = now.h; screenReal = true
+    }
+}
 
 object Store {
     private const val PREFS = "autoclicker"
@@ -172,13 +181,13 @@ object Store {
     }
 
     fun save(ctx: Context, cfg: Config) {
-        // 현재 화면 해상도를 기록해 둔다 (다른 해상도 기기로 옮길 때 변환 기준)
-        val (w, h) = curScreen(ctx)
-        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h; cfg.screenReal = true }
+        // 화면 기록은 좌표를 실제로 맞춘 곳(Screens.fit)에서만 바꾼다.
+        // 여기서 덮어쓰면 설정 화면(세로)에서 저장할 때 게임(가로) 좌표에 엉뚱한 크기가 적힌다.
+        if (cfg.screenW <= 0 || cfg.screenH <= 0) cfg.stamp(Screens.current(ctx))
         prefs(ctx).edit().putString(KEY, toJson(cfg).toString()).apply()
     }
 
-    /** 현재 화면 픽셀 크기 (포인트 좌표가 사는 공간의 근사값). */
+    /** 앱이 쓰는 영역 크기 (실제 크기를 못 얻을 때만) */
     private fun legacyScreen(ctx: Context): Pair<Int, Int> {
         val dm = ctx.resources.displayMetrics
         return dm.widthPixels to dm.heightPixels
@@ -205,36 +214,11 @@ object Store {
         }
     }
 
-    /** cfg의 포인트 좌표를 cfg.screenW/H(만든 해상도)에서 현재 화면으로 비율 변환한다. */
-    fun scaleToCurrent(ctx: Context, cfg: Config) {
-        // 예전 방식으로 기록된 매크로(screenReal=false)는 예전 기준(앱 영역 크기)으로 비교해 같은 기기에서 어긋나지 않게 한다
-        val (cw, ch) = if (cfg.screenReal) curScreen(ctx) else legacyScreen(ctx)
-        val sw = cfg.screenW
-        val sh = cfg.screenH
-        lastScaleInfo = when {
-            sw <= 0 || sh <= 0 -> "보낸 화면 정보 없음 → 변환 안 됨"
-            sw == cw && sh == ch -> "화면 ${cw}x${ch} 동일 → 변환 없음"
-            else -> "화면 ${sw}x${sh} → ${cw}x${ch} 로 변환"
-        } + if (cfg.screenReal) "" else " (옛 기록)"
-        scalePoints(cfg, cw, ch)
-    }
+    /** cfg의 포인트를 만든 화면에서 지금 화면으로 옮긴다 (해상도·방향·홈버튼 줄 고려). */
+    fun fitToScreen(ctx: Context, cfg: Config): Screens.Fit = Screens.fit(cfg, Screens.current(ctx)).also { lastScaleInfo = it.info }
 
-    /** 가장 최근 변환 결과 설명 (진단 표시용) */
+    /** 가장 최근 변환 결과 설명 (안내 표시용). 변환이 없었으면 빈 글자 */
     @Volatile var lastScaleInfo = ""
-
-
-    /** (순수 계산) cfg 포인트를 cfg.screenW/H 기준 비율로 cw x ch 화면에 맞춘다. 해상도 모르면(0) 그대로 둔다. */
-    internal fun scalePoints(cfg: Config, cw: Int, ch: Int) {
-        val sw = cfg.screenW
-        val sh = cfg.screenH
-        if (sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0 || (sw == cw && sh == ch)) return
-        cfg.points.forEach { p ->
-            p.x = (p.x.toLong() * cw / sw).toInt().coerceIn(0, cw - 1)
-            p.y = (p.y.toLong() * ch / sh).toInt().coerceIn(0, ch - 1)
-        }
-        cfg.screenW = cw
-        cfg.screenH = ch
-    }
 
     /** 가장 최근 applyMacro 가 화면 안으로 끌어온 포인트 수 (안내 표시용) */
     @Volatile var lastClampedCount = 0
@@ -361,8 +345,7 @@ object Store {
     }
 
     fun saveMacro(ctx: Context, name: String, cfg: Config) {
-        val (w, h) = curScreen(ctx)
-        if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h; cfg.screenReal = true } // 만든 해상도 기록
+        if (cfg.screenW <= 0 || cfg.screenH <= 0) cfg.stamp(Screens.current(ctx))
         val all = macros(ctx).put(name, toJson(cfg))
         prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
     }
@@ -602,9 +585,8 @@ object Store {
         m.screenW = o.optInt("screenW", 0)
         m.screenH = o.optInt("screenH", 0)
         m.screenReal = o.optBoolean("screenReal", false)
-        scaleToCurrent(ctx, m)
         // 화면 밖으로 나간 포인트는 불러올 때 자동으로 화면 안으로 끌어온다 (저장된 매크로 자체는 그대로)
-        lastClampedCount = clampToScreen(ctx, m)
+        lastClampedCount = fitToScreen(ctx, m).clamped
         cfg.points.clear()
         cfg.points.addAll(m.points)
         cfg.repeat = m.repeat
@@ -618,6 +600,8 @@ object Store {
         cfg.screenW = m.screenW
         cfg.screenH = m.screenH
         cfg.screenReal = m.screenReal
+        cfg.spec = m.spec
+        cfg.source = m.source
         // keepAliveSec(유지 탭 간격)은 앱 전체 설정이라 매크로를 불러와도 그대로 둔다
         cfg.currentMacro = name
         return true
@@ -753,7 +737,11 @@ object Store {
             highlightOffApplied = o.optBoolean("highlightOffApplied", false),
             dimWhileWaiting = o.optBoolean("dimWhileWaiting", false),
             autoResume = o.optBoolean("autoResume", true),
-        )
+        ).apply {
+            // 예전 앱을 거치며 screenW/H 만 바뀐 기록이면 spec 은 낡은 값이라 쓰지 않는다
+            spec = ScreenSpec.fromJson(o.optJSONArray("spec"))?.takeIf { it.w == screenW && it.h == screenH }
+            source = PointSource.fromJson(o.optJSONObject("source"))
+        }
     }
 
     private fun toJson(cfg: Config): JSONObject {
@@ -797,6 +785,8 @@ object Store {
             .put("screenH", cfg.screenH)
             .put("splitDistinctTaps", cfg.splitDistinctTaps)
             .put("screenReal", cfg.screenReal)
+            .put("spec", cfg.spec?.toJson())
+            .put("source", cfg.source?.toJson())
             .put("showMemory", cfg.showMemory)
             .put("tapJitter", cfg.tapJitter)
             .put("highlightOffApplied", cfg.highlightOffApplied)

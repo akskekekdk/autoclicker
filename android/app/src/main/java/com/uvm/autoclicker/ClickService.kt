@@ -58,6 +58,8 @@ class ClickService : AccessibilityService() {
         private const val MARKER_DP = 32
         private const val NOTIF_CHANNEL = "autoclicker_run"
         private const val NOTIF_ID = 1001
+        /** 화면이 바뀐 뒤 자리잡을 때까지 기다리는 시간 */
+        private const val SCREEN_SETTLE_MS = 400L
         private const val CAPTURE_NOTIF_ID = 1003
         private const val ACTION_STOP = "com.uvm.autoclicker.STOP"
         /** 터치 감지층에서 터치 위치마다 비워 두는 구멍 크기 */
@@ -488,6 +490,7 @@ class ClickService : AccessibilityService() {
             wm = getSystemService(WINDOW_SERVICE) as WindowManager
             getSystemService(NotificationManager::class.java)?.cancel(7001) // 업데이트 후 '접근성 켜기' 안내 제거
             config = Store.load(this)
+            Store.fitToScreen(this, config)
             // registerReceiver(수신기, 필터, 플래그) 3-인자 형태는 API 26부터라 안드로이드 7에서 쓰면
             // NoSuchMethodError로 접근성 켜는 순간 앱이 죽는다. 33 미만에선 2-인자 형태를 쓴다.
             if (Build.VERSION.SDK_INT >= 33) {
@@ -645,7 +648,10 @@ class ClickService : AccessibilityService() {
     fun showPanel() {
         if (panel != null) return
         buildPanel()
+        addBarProbes()
+        Store.fitToScreen(this, config)
         rebuildMarkers()
+        screenChanged()
     }
 
     fun hidePanel() {
@@ -657,6 +663,7 @@ class ClickService : AccessibilityService() {
         scheduleView = null
         scheduleParams = null
         hideMemView()
+        removeBarProbes()
         panel?.let { wm.removeView(it) }
         panel = null
     }
@@ -665,6 +672,7 @@ class ClickService : AccessibilityService() {
     fun reload() {
         stop()
         config = Store.load(this)
+        Store.fitToScreen(this, config)
         deletedStack.clear() // 설정을 새로 읽으면 포인트 객체가 바뀌어 예전 되돌리기가 맞지 않는다
         removeDiag() // 설정 저장/새로고침 때 진단 상자를 없앤다 (다음 실행에서 진단 켜져 있으면 다시 뜸)
         if (panel != null) rebuildMarkers()
@@ -673,7 +681,7 @@ class ClickService : AccessibilityService() {
     /** 화면 밖으로 나간 포인트를 화면 안으로 끌어온다. 옮긴 개수 반환. */
     fun rescueOffscreenPoints(): Int {
         if (running) return -1
-        val moved = Store.clampToScreen(this, config)
+        val moved = Store.fitToScreen(this, config).clamped
         if (moved > 0) {
             saveConfig()
             if (panel != null) rebuildMarkers()
@@ -698,6 +706,7 @@ class ClickService : AccessibilityService() {
     private val panelPos = HashMap<Int, Pair<Int, Int>>()
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        screenChanged()
         val o = newConfig.orientation
         if (o == lastOrientation) return
         val prev = lastOrientation
@@ -998,6 +1007,7 @@ class ClickService : AccessibilityService() {
                 config.repeat = 1
                 deletedStack.clear()
             }
+            Store.fitToScreen(this, config)
             Store.trimLoops(config.points)
             config.points.addAll(points)
             saveConfig()
@@ -1017,22 +1027,112 @@ class ClickService : AccessibilityService() {
 
     /** 눈 버튼: 마커(매크로 포인트)를 보이기/숨기기 토글. 실행 중에도 쓸 수 있다. */
     private fun toggleMarkersHidden() {
-        markersHidden = !markersHidden
-        eyeBtn?.let { if (markersHidden) setBtn(it, R.drawable.ic_eye_off, "보이기") else setBtn(it, R.drawable.ic_eye, "숨기기") }
+        markersHidden = !markersHidden && !settingsOnTop // 설정 화면 때문에 안 보이던 중이면 '보이기'로 동작한다
+        if (!markersHidden) {
+            showOverSettings = true
+            if (!running) {
+                if (Store.fitToScreen(this, config).moved) { saveConfig(); rebuildMarkers() }
+                if (config.points.isEmpty()) Toast.makeText(this, "이 매크로에는 표시할 포인트가 없습니다", Toast.LENGTH_SHORT).show()
+            }
+        }
         applyMarkerVisibility()
     }
 
+    /** 설정 화면 위에서도 원을 보이게 할지. 설정 화면이 떠 있을 때 매크로를 불러오거나 '보이기'를 누르면 켜진다. */
+    private var showOverSettings = false
+
     /** 설정 화면을 보는 동안에는 원과 예약 안내가 글과 버튼을 가리지 않게 숨긴다 (실행 중에는 그대로) */
-    private val settingsOnTop get() = !running && SettingsActivity.instance != null
+    private val settingsOnTop get() = !running && !showOverSettings && SettingsActivity.instance != null
 
     fun onSettingsVisibility() {
+        showOverSettings = false
         if (panel != null && recorder == null && regionPicker == null) applyMarkerVisibility()
+    }
+
+    // ------------------------------------------------------------- 화면 바뀜(회전·해상도·홈버튼 줄)
+    private val screenHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val screenCheck = Runnable { onScreenSettled() }
+    private var barProbes: List<View> = emptyList()
+    private val dialogs = ArrayList<java.lang.ref.WeakReference<AlertDialog>>()
+
+    private fun screenChanged() {
+        screenHandler.removeCallbacks(screenCheck)
+        screenHandler.postDelayed(screenCheck, SCREEN_SETTLE_MS)
+    }
+
+    /**
+     * 홈버튼 줄이 지금 보이는지 재는 두께 1px 투명 창 두 개 (가로줄·세로줄).
+     * 시스템이 홈버튼 줄을 뺀 자리에 창을 놓아 주므로, 창 끝과 화면 끝의 차이가 홈버튼 줄 두께다.
+     */
+    private fun addBarProbes() {
+        if (barProbes.isNotEmpty()) return
+        val match = WindowManager.LayoutParams.MATCH_PARENT
+        barProbes = listOf(match to 1, 1 to match).mapNotNull { (w, h) ->
+            val v = View(this)
+            val p = WindowManager.LayoutParams(
+                w, h, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                if (Build.VERSION.SDK_INT >= 28) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                if (Build.VERSION.SDK_INT >= 30) fitInsetsTypes = android.view.WindowInsets.Type.navigationBars()
+            }
+            v.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+                if (r - l != or - ol || b - t != ob - ot) screenChanged()
+            }
+            try { wm.addView(v, p); v } catch (_: Exception) { null }
+        }
+    }
+
+    private fun removeBarProbes() {
+        barProbes.forEach { try { wm.removeView(it) } catch (_: Exception) {} }
+        barProbes = emptyList()
+        screenHandler.removeCallbacks(screenCheck)
+    }
+
+    private fun measureBars() {
+        val (row, col) = barProbes.takeIf { it.size == 2 } ?: return
+        if (row.width <= 1 || col.height <= 1) return
+        val (w, h) = Store.curScreen(this)
+        val a = IntArray(2).also { row.getLocationOnScreen(it) }
+        val b = IntArray(2).also { col.getLocationOnScreen(it) }
+        Screens.visibleBars = intArrayOf(a[0].coerceAtLeast(0), (w - a[0] - row.width).coerceAtLeast(0), (h - b[1] - col.height).coerceAtLeast(0))
+    }
+
+    private fun onScreenSettled() {
+        if (panel == null) return
+        // 우리 창이 떠 있으면 게임이 숨겨 둔 홈버튼 줄이 잠깐 나온다. 닫힌 뒤에 잰다
+        dialogs.removeAll { it.get()?.isShowing != true }
+        if (dialogs.isNotEmpty() || recorder != null || regionPicker != null) { screenChanged(); return }
+        measureBars()
+        if (running) retarget() else if (Store.fitToScreen(this, config).moved) rebuildMarkers()
+    }
+
+    /** 실행 중 화면이 바뀌면(게임이 켜지며 가로로 도는 등) 누를 위치와 원을 새 화면에 맞춘다. */
+    private fun retarget() {
+        refreshScreenSize()
+        if (targets.size != config.points.size) return
+        val next = Screens.targets(config, Screens.current(this))
+        if (next.indices.all { next[it].contentEquals(targets[it]) }) return
+        targets = next
+        markers.forEachIndexed { i, m ->
+            val t = next.getOrNull(i) ?: return@forEachIndexed
+            m.params.x = t[0].toInt() - markerPx / 2
+            m.params.y = t[1].toInt() - markerPx / 2
+            try { wm.updateViewLayout(m.view, m.params) } catch (_: Exception) {}
+        }
+        runLog("화면이 바뀌어 누를 위치를 맞춤 (${Screens.current(this).label()})")
+        if (catchers.isNotEmpty()) addTouchCatchers()
     }
 
     private fun applyMarkerVisibility() {
         // 마커 표시는 접기와 무관하게 눈 버튼(보이기/숨기기) 상태만 따른다.
         // (접어도 접기 전과 같은 상태가 유지된다.)
         val visible = !markersHidden && !settingsOnTop
+        eyeBtn?.let { if (visible) setBtn(it, R.drawable.ic_eye, "숨기기") else setBtn(it, R.drawable.ic_eye_off, "보이기") }
         markers.forEach { it.view.visibility = if (visible) View.VISIBLE else View.GONE }
         // 미리보기는 정지 상태에서 패널이 펼쳐져 있고, 숨기지 않았을 때만 보인다
         val pv = !running && !minimized && visible
@@ -1557,6 +1657,7 @@ class ClickService : AccessibilityService() {
     // ---------------------------------------------------------- point edits
     private fun addPoint() {
         if (running) return
+        Store.fitToScreen(this, config) // 기존 원들을 지금 화면에 맞춘 뒤 새 원을 놓는다
         val dm = resources.displayMetrics
         val offset = dp(24) * (config.points.size % 6)
         // 마지막 포인트와 위치만 다르고 나머지(동작·대기·횟수·확률·예약 설정)는 똑같이 만든다.
@@ -1601,6 +1702,7 @@ class ClickService : AccessibilityService() {
             return
         }
         last()
+        Store.fitToScreen(this, config)
         saveConfig()
         rebuildMarkers()
         Toast.makeText(this, "되돌렸습니다", Toast.LENGTH_SHORT).show()
@@ -1608,7 +1710,10 @@ class ClickService : AccessibilityService() {
 
     // --------------------------------------------------------------- macros
     private fun overlayDialog(builder: AlertDialog.Builder): AlertDialog =
-        builder.create().apply { window?.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) }
+        builder.create().apply {
+            window?.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+            dialogs.add(java.lang.ref.WeakReference(this))
+        }
 
     private val dialogTheme get() = Ui.dialogContext(this)
 
@@ -2215,11 +2320,9 @@ class ClickService : AccessibilityService() {
                     if (name.isEmpty()) {
                         Toast.makeText(this, "이름을 입력하세요", Toast.LENGTH_SHORT).show()
                     } else {
-                        // 보낸 기기의 화면 크기 기준 좌표를 이 기기 화면에 맞게 변환한 뒤 저장한다
-                        // (saveMacro 가 해상도 기록을 이 기기 것으로 덮어쓰므로, 변환을 먼저 하지 않으면 상대 위치가 사라진다)
-                        Store.scaleToCurrent(this, parsed.config)
+                        // 보낸 기기의 화면 기록을 그대로 저장한다. 불러올 때 게임 화면에 맞춰 바뀐다
                         Store.saveMacro(this, name, parsed.config)
-                        Toast.makeText(this, "'$name' 매크로를 가져왔습니다\n" + Store.lastScaleInfo, Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "'$name' 매크로를 가져왔습니다. 불러올 때 화면에 맞게 바뀝니다", Toast.LENGTH_LONG).show()
                     }
                 }
                 .setNegativeButton("취소", null)
@@ -2275,12 +2378,13 @@ class ClickService : AccessibilityService() {
         }
         deletedStack.clear() // 다른 매크로에서 지운 포인트가 이 매크로로 되살아나지 않게
         saveConfig()
+        showOverSettings = true
         rebuildMarkers()
         val moved = Store.lastClampedCount
         Toast.makeText(
             this,
             (if (moved > 0) "'$name' 불러왔습니다 (화면 밖 포인트 ${moved}개를 안으로 옮김)" else "'$name' 불러왔습니다") +
-                "\n" + Store.lastScaleInfo,
+                (if (Store.lastScaleInfo.isEmpty()) "" else "\n" + Store.lastScaleInfo),
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -2852,10 +2956,8 @@ class ClickService : AccessibilityService() {
         if (running && startAt > 0 && config.keepAliveSec > 0 && markers.isNotEmpty()) try {
             // 마커를 숨겨 두면 뷰 위치를 알 수 없으므로(왼쪽 위 구석을 누르게 됨) 포인트 좌표를 쓴다
             refreshScreenSize()
-            val p0 = config.points[0]
-            val cx = p0.x.toFloat().coerceIn(1f, screenW - 1f)
-            val cy = p0.y.toFloat().coerceIn(1f, screenH - 1f)
-            val path = Path().apply { moveTo(cx, cy) }
+            val p0 = Screens.targets(config, Screens.current(this))[0]
+            val path = Path().apply { moveTo(p0[0], p0[1]) }
             val g = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, 30))
                 .build()
@@ -2910,12 +3012,7 @@ class ClickService : AccessibilityService() {
         // 마커 중심 = 포인트 좌표(화면 좌표)이므로 그대로 터치 지점이 된다.
         // 화면 밖(음수·해상도 초과) 좌표가 있으면 GestureDescription이 'Path bounds must not be negative'로
         // 예외를 던져 앱이 죽는다(안드로이드 7 등). 화면 안으로 제한해 둔다.
-        targets = config.points.map {
-            floatArrayOf(
-                it.x.toFloat().coerceIn(1f, screenW - 1f),
-                it.y.toFloat().coerceIn(1f, screenH - 1f)
-            )
-        }
+        targets = Screens.targets(config, Screens.current(this))
         if (config.stopMode != StopMode.BUTTON_ONLY) addTouchCatchers()
         // 매크로 전체 실행 시간 제한: '시간 동안 반복'(초)이 있으면 그것을, 없으면 설정의 분 제한을 쓴다
         val limitSec = if (config.maxRunSeconds > 0) config.maxRunSeconds else config.maxRunMinutes * 60
@@ -3131,6 +3228,7 @@ class ClickService : AccessibilityService() {
         handler.postDelayed({ if (!running) setMarkersTouchable(true) }, STOP_GRACE_MS)
         applyMarkerVisibility()
         updateInfo()
+        screenChanged() // 실행하는 동안 화면이 바뀌었으면 원을 맞춘다
     }
 
     /**
