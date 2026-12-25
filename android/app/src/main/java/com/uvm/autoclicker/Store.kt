@@ -138,6 +138,9 @@ data class Config(
     var spec: ScreenSpec? = null
     var source: PointSource? = null
 
+    /** 실행을 끝낼 시간(초). '시간 동안 반복'과 '실행 시간 제한' 중 먼저 끝나는 쪽, 둘 다 없으면 0 */
+    val limitSec: Int get() = listOf(maxRunSeconds, maxRunMinutes * 60).filter { it > 0 }.minOrNull() ?: 0
+
     fun stamp(now: ScreenSpec) {
         spec = now
         screenW = now.w; screenH = now.h; screenReal = true

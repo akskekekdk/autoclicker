@@ -106,6 +106,7 @@ class ClickService : AccessibilityService() {
         /** 마지막 생존 신호가 이보다 오래됐으면(기기를 한참 꺼 둔 경우 등) 예약을 이어가지 않는다 */
         private const val RESUME_LIMIT_MS = 30 * 60_000L
         private const val MAX_RESUMES = 3
+        private const val RESUME_STABLE_MS = 10 * 60_000L
         /** 타이머 화면에서 이 시간 안에 못 읽으면 실패로 본다 */
         private const val AUTO_READ_TIMEOUT_MS = 20_000L
     }
@@ -408,6 +409,8 @@ class ClickService : AccessibilityService() {
             val min = (now - runStartedAt) / 60_000
             val ago: Long = if (lastDoneAt == 0L) -1L else (now - lastDoneAt) / 1000
             Store.setLastAlive(this@ClickService)
+            // 한동안 잘 돌았으면 '계속 꺼짐'이 아니다: 몇 시간에 한 번씩 꺼져도 끝까지 이어가게 횟수를 새로 센다
+            if (planResumes > 0 && now - runStartedAt >= RESUME_STABLE_MS) { planResumes = 0; persistPlan() }
             hbCount++
             // 로그가 하트비트로 가득 차 중요한 연결/끊김 기록이 밀려나지 않게: 처음 10분은 30초마다, 이후는 2.5분마다(이상 징후가 있으면 매번)
             val quiet = hbCount > 20 && hbCount % 5 != 0 && ago in 0L..3L && cancelCount == lastHbCancel
@@ -511,7 +514,7 @@ class ClickService : AccessibilityService() {
                 val laTxt = if (la > 0) java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(la)) else "알 수 없음"
                 Store.appendRunLog(this, "⚠ 이전 실행이 정상 정지 없이 끊김(앱 강제종료·메모리 부족·재부팅·시스템 정리 의심). 마지막 생존 신호: $laTxt")
                 Store.markRunning(this, false)
-            }
+            } else Store.clearPlan(this) // 정상으로 끝났는데 남아 있는 옛 계획은 버린다
             logLastExit()
             Store.appendRunLog(this, "🔌 접근성 서비스 연결됨 (앱 v$ver, 안드로이드 ${Build.VERSION.RELEASE}/SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL}, pid ${android.os.Process.myPid()})")
         } catch (_: Throwable) {}
@@ -558,13 +561,34 @@ class ClickService : AccessibilityService() {
             Store.clearPlan(this)
             return
         }
-        Toast.makeText(this, "앱이 꺼졌다 켜졌습니다. 5초 뒤 남은 예약을 이어서 실행합니다 (■ 로 정지)", Toast.LENGTH_LONG).show()
-        uiHandler.postDelayed({
-            if (running || panel == null || recorder != null) return@postDelayed
+        Toast.makeText(this, "앱이 꺼졌다 켜졌습니다. 5초 뒤 남은 예약을 이어서 실행합니다 (볼륨 키로 취소)", Toast.LENGTH_LONG).show()
+        Store.markRunning(this, true) // 기다리는 5초 사이에 또 꺼져도 다음에 이어갈 수 있게
+        resumeSoon(plan)
+    }
+
+    private var pendingResume: Runnable? = null
+
+    /** 사용자가 직접 시작하거나 다른 매크로를 불러오면 이어하기를 그만둔다 (멈춘 뒤 혼자 다시 시작하지 않게). */
+    private fun cancelResume() {
+        uiHandler.removeCallbacks(pendingResume ?: return)
+        pendingResume = null
+        Store.markRunning(this, false)
+        Store.clearPlan(this)
+    }
+
+    private fun resumeSoon(plan: RunPlan) {
+        val task = Runnable {
+            pendingResume = null
+            if (running || panel == null) return@Runnable
+            // 녹화·위치 지정·설정 창을 쓰는 중이면 끝날 때까지 미룬다 (편집 중인 내용과 섞이지 않게)
+            if (recorder != null || regionPicker != null || dialogs.any { it.get()?.isShowing == true }) { resumeSoon(plan); return@Runnable }
             val next = RunPlan(plan.auto, plan.sessions, plan.fireAt, plan.doneIdx, plan.resumes + 1)
+            Store.markRunning(this, false) // 실제로 시작되면 다시 켜진다
             runLog("↩ 남은 예약 이어서 실행 (${next.resumes}번째)")
             if (plan.auto) startAuto(test = false, resumes = next.resumes) else start(next)
-        }, 5000)
+        }
+        pendingResume = task
+        uiHandler.postDelayed(task, 5000)
     }
 
     /** 지금 예약 진행 상황을 저장한다 (앱이 죽었을 때 이어하기용). */
@@ -646,7 +670,7 @@ class ClickService : AccessibilityService() {
 
     // 볼륨 키로 언제든 정지 (연타가 빨라 화면 터치가 안 먹힐 때도 동작). 이벤트는 소비하지 않아 볼륨도 평소대로 조절된다.
     override fun onKeyEvent(event: android.view.KeyEvent?): Boolean {
-        if (running && event?.action == android.view.KeyEvent.ACTION_DOWN &&
+        if ((running || pendingResume != null) && event?.action == android.view.KeyEvent.ACTION_DOWN &&
             (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
                 event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)
         ) {
@@ -1032,7 +1056,13 @@ class ClickService : AccessibilityService() {
     }
 
     private fun askRecorded(points: List<ClickPoint>) {
-        fun finish(replace: Boolean) {
+        fun finish(replace: Boolean, fresh: Boolean = false) {
+            if (running) { Toast.makeText(this, "실행 중에는 바꿀 수 없습니다", Toast.LENGTH_LONG).show(); return }
+            if (fresh) { // 앞 매크로의 예약·타이머·시간 반복이 남으면 ▶을 눌러도 녹화한 동작이 바로 실행되지 않는다
+                config.sessions.clear()
+                config.auto = AutoTimer()
+                config.maxRunSeconds = 0
+            }
             if (replace) {
                 config.points.clear()
                 config.currentMacro = ""
@@ -1050,8 +1080,8 @@ class ClickService : AccessibilityService() {
         overlayDialog(
             AlertDialog.Builder(dialogTheme)
                 .setTitle("녹화한 동작 ${points.size}개")
-                .setMessage("지금 화면의 포인트 ${config.points.size}개를 어떻게 할까요?\n(저장해 둔 매크로는 바뀌지 않습니다)")
-                .setPositiveButton("새로 바꾸기") { _, _ -> finish(true) }
+                .setMessage("지금 화면의 포인트 ${config.points.size}개를 어떻게 할까요?\n'새로 바꾸기'는 지금 걸린 예약과 타이머 설정도 비웁니다.\n(저장해 둔 매크로는 바뀌지 않습니다)")
+                .setPositiveButton("새로 바꾸기") { _, _ -> finish(true, fresh = true) }
                 .setNeutralButton("뒤에 추가") { _, _ -> finish(false) }
                 .setNegativeButton("버리기", null)
         ).show()
@@ -1166,7 +1196,8 @@ class ClickService : AccessibilityService() {
         // (접어도 접기 전과 같은 상태가 유지된다.)
         val visible = !markersHidden && !settingsOnTop
         eyeBtn?.let { if (visible) setBtn(it, R.drawable.ic_eye, "숨기기") else setBtn(it, R.drawable.ic_eye_off, "보이기") }
-        markers.forEach { it.view.visibility = if (visible) View.VISIBLE else View.GONE }
+        val covered = editDialog?.isShowing == true && markersOverEdit
+        markers.forEach { it.view.visibility = if (visible && !covered) View.VISIBLE else View.GONE }
         // 미리보기는 정지 상태에서 패널이 펼쳐져 있고, 숨기지 않았을 때만 보인다
         val pv = !running && !minimized && visible
         previewMarkers.forEach { it.visibility = if (pv) View.VISIBLE else View.GONE }
@@ -1490,8 +1521,6 @@ class ClickService : AccessibilityService() {
             Store.movePoint(config.points, at, t)
             saveConfig()
             rebuildMarkers()
-            // 새로 만든 원은 이 창 위로 올라와 버튼을 가리므로, 창을 닫을 때까지 숨겨 둔다
-            markers.forEach { it.view.visibility = View.GONE }
             title()
         }
         fun moveBy(d: Int) = moveTo(config.points.indexOfFirst { it === point } + d)
@@ -1604,7 +1633,11 @@ class ClickService : AccessibilityService() {
             }
         } else null
         dialog = showForm("${index + 1}번 포인트", box, neutral = next) { trySave() }
-        dialog.setOnDismissListener { if (panel != null) applyMarkerVisibility() }
+        editDialog = dialog
+        dialog.setOnDismissListener { d ->
+            if (editDialog === d) editDialog = null
+            if (panel != null) applyMarkerVisibility()
+        }
         title()
     }
 
@@ -1650,7 +1683,12 @@ class ClickService : AccessibilityService() {
         }
     }
 
+    /** 열려 있는 포인트 창. 그동안 새로 만든 원은 창 위로 올라와 버튼을 가리므로 닫을 때까지 숨긴다 */
+    private var editDialog: AlertDialog? = null
+    private var markersOverEdit = false
+
     private fun rebuildMarkers() {
+        markersOverEdit = editDialog?.isShowing == true
         removeMarkers()
         val labels = markerLabels()
         config.points.forEachIndexed { i, p -> markers.add(createMarker(i, labels[i], p)) }
@@ -1880,7 +1918,9 @@ class ClickService : AccessibilityService() {
                     Loops.set(config.points, rows.map { it.read()!! })
                     saveConfig()
                     rebuildMarkers()
-                    Toast.makeText(this, when (mode.index) { 0 -> "무한 반복"; 1 -> "${n}회 반복"; else -> "${formatSec(sec!!)} 동안 반복" }, Toast.LENGTH_SHORT).show()
+                    val cut = config.maxRunMinutes * 60 // 설정의 '실행 시간 제한'이 먼저 끝나면 알려준다
+                    Toast.makeText(this, when (mode.index) { 0 -> "무한 반복"; 1 -> "${n}회 반복"; else -> "${formatSec(sec!!)} 동안 반복" } +
+                        (if (cut > 0 && (mode.index != 2 || cut < sec!!)) "\n설정의 '실행 시간 제한' ${formatSec(cut)}이 되면 먼저 멈춥니다" else ""), Toast.LENGTH_LONG).show()
                     null
                 }
             }
@@ -2005,6 +2045,14 @@ class ClickService : AccessibilityService() {
             more.forEach { addView(it, Ui.wide(dp(6))) }
         }
         fun regionText() = if (a.hasRegion) "위치 다시 지정 (${a.right - a.left}×${a.bottom - a.top})" else "타이머 위치 지정"
+        val keepAlive = Ui.numberField(c, config.keepAliveSec)
+        /** 다른 화면으로 넘어가기 전에, 이 창에 입력해 둔 시간 예약과 유지 탭을 남겨 둔다 */
+        fun keepInputs() {
+            val list = rows.map { it.read() }
+            if (list.none { it == null }) config.sessions = Store.sortSessions(list.filterNotNull())
+            keepAlive.text.toString().ifBlank { "0" }.toIntOrNull()?.takeIf { it >= 0 }?.let { config.keepAliveSec = it }
+            saveConfig()
+        }
         val others = Store.macroAutos(this).filterKeys { it != current }
         val saved = current.isNotEmpty() && current in Store.macroNames(this)
         val autoTab = Ui.column(c).apply {
@@ -2018,6 +2066,7 @@ class ClickService : AccessibilityService() {
                 overlayDialog(
                     AlertDialog.Builder(c).setTitle("어느 매크로에서 가져올까요?")
                         .setItems(names.toTypedArray()) { _, i ->
+                            keepInputs()
                             dialog?.dismiss()
                             // '이 매크로'는 그 매크로 자신을 뜻했으므로, 가져온 뒤에도 그대로 이 매크로 자신을 뜻한다
                             showScheduleDialog(1, others.getValue(names[i]))
@@ -2027,6 +2076,7 @@ class ClickService : AccessibilityService() {
             addView(step(1, "타이머 화면까지 가는 매크로", pickerButton(c, none("이동 없음 (항상 보임)"), a.goMacro, "이동 매크로") { a.goMacro = it }))
             addView(step(2, "타이머 읽기", Ui.button(c, regionText()) {
                 readAuto()?.let { Toast.makeText(this@ClickService, it, Toast.LENGTH_LONG).show(); return@button }
+                keepInputs()
                 saveAuto(a)
                 dialog?.dismiss()
                 pickRegion()
@@ -2045,12 +2095,12 @@ class ClickService : AccessibilityService() {
             addView(Ui.button(c, "이동부터 읽기까지 시험하기") {
                 val err = readAuto() ?: if (!a.hasRegion) "먼저 타이머 위치를 지정하세요" else null
                 if (err != null) { Toast.makeText(this@ClickService, err, Toast.LENGTH_LONG).show(); return@button }
+                keepInputs()
                 saveAuto(a)
                 dialog?.dismiss()
                 startAuto(test = true)
             }, Ui.wide(dp(6)))
         }
-        val keepAlive = Ui.numberField(c, config.keepAliveSec)
         fun sync(i: Int) {
             timeTab.visibility = if (i == 0) View.VISIBLE else View.GONE
             autoTab.visibility = if (i == 1) View.VISIBLE else View.GONE
@@ -2471,6 +2521,7 @@ class ClickService : AccessibilityService() {
 
     private fun loadMacro(name: String) {
         if (running) return
+        cancelResume()
         // 저장된 매크로는 '현재 상태 저장'을 눌렀을 때만 바뀐다 (불러온 뒤 수정한 내용은 자동 저장하지 않음)
         if (!Store.applyMacro(this, name, config)) {
             Toast.makeText(this, "'$name'을(를) 불러오지 못했습니다", Toast.LENGTH_SHORT).show()
@@ -2583,6 +2634,7 @@ class ClickService : AccessibilityService() {
     }
 
     private fun start(plan: RunPlan? = null) {
+        if (plan == null) { cancelResume(); Store.clearPlan(this) } // 옛 계획이 남아 엉뚱한 예약이 이어지지 않게
         // 승인되지 않은 기기는 실행을 막는다 (공유 대상만 사용)
         if (!License.isApproved(this)) {
             showLicenseBlock()
@@ -2802,9 +2854,10 @@ class ClickService : AccessibilityService() {
     /** 이동 → 타이머 읽기 → 복귀 → 대기 → 본 매크로 → 처음부터. test 면 읽기까지만 하고 결과를 보여준다. */
     private fun startAuto(test: Boolean, resumes: Int = 0) {
         if (running) return
+        if (resumes == 0) cancelResume()
         val a = config.auto.copy()
         val names = Store.macroNames(this)
-        val missing = listOf(a.goMacro, a.backMacro, a.idleMacro, a.waitMacro, a.mainMacro).filter { it.isNotEmpty() && it !in names }
+        val missing = listOf(a.goMacro, a.backMacro, a.idleMacro, if (a.leadSec > 0) a.waitMacro else "", a.mainMacro).filter { it.isNotEmpty() && it !in names }
         val problem = when {
             !a.hasRegion -> "⏰ 예약 → 타이머 자동에서 '타이머 위치'를 먼저 지정하세요"
             !test && a.mainMacro.isEmpty() && config.points.isEmpty() -> "⏰ 예약 → 타이머 자동에서 '시간이 되면 실행할 매크로'를 고르세요"
@@ -2835,14 +2888,18 @@ class ClickService : AccessibilityService() {
         return ++autoGen
     }
 
-    /** 단계 매크로를 실행한다. 이동·복귀는 끝나야 다음으로 넘어가므로 무한 반복이면 1회로 본다. */
+    /**
+     * 단계 매크로를 실행한다. 이동·복귀는 끝나야 다음으로 넘어가므로 무한 반복이면 1회로 본다.
+     * '시간 동안 반복' 매크로는 그 시간만큼 돌고 스스로 끝난다. 대기 중 매크로는 횟수처럼 그 시간도 무시하고 계속 돈다.
+     */
     private fun autoRunMacro(phase: AutoPhase, name: String, repeats: Int?) {
         val c = loadRunMacro(name)
         if (c == null) { autoStop("매크로 '$name'을(를) 불러오지 못해 정지했습니다"); return }
         enterPhase(phase)
+        if (phase == AutoPhase.IDLE) c.maxRunSeconds = 0
         config = c
         rebuildMarkers()
-        activeRepeat = repeats ?: c.repeat.coerceAtLeast(1)
+        activeRepeat = repeats ?: if (c.maxRunSeconds > 0) c.repeat else c.repeat.coerceAtLeast(1)
         runLog("⏲ ${phase.label}: ${name.ifEmpty { "이 매크로" }} (${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
         beginRun()
     }
@@ -2923,9 +2980,9 @@ class ClickService : AccessibilityService() {
     /** 매크로를 끝까지 한 번 실행하는 데 걸리는 예상 시간(ms) */
     private fun macroMs(name: String): Long {
         val c = (if (name.isEmpty()) null else loadRunMacro(name)) ?: return 0L
-        val all = (Store.cycleMs(c, c) ?: 0.0) * c.repeat.coerceAtLeast(1)
-        val limit = if (c.maxRunSeconds > 0) c.maxRunSeconds * 1000.0 else if (c.maxRunMinutes > 0) c.maxRunMinutes * 60_000.0 else all
-        return minOf(all, limit).toLong()
+        val limit = if (c.limitSec > 0) c.limitSec * 1000.0 else Double.MAX_VALUE
+        if (c.repeat == 0 && c.maxRunSeconds > 0) return limit.toLong()
+        return minOf((Store.cycleMs(c, c) ?: 0.0) * c.repeat.coerceAtLeast(1), limit).toLong()
     }
 
     /** 대기 중 매크로 한 바퀴의 예상 시간(ms). 매크로가 없거나 바퀴가 없으면 null */
@@ -3174,8 +3231,8 @@ class ClickService : AccessibilityService() {
         // 예외를 던져 앱이 죽는다(안드로이드 7 등). 화면 안으로 제한해 둔다.
         targets = Screens.targets(config, Screens.current(this))
         if (config.stopMode != StopMode.BUTTON_ONLY) addTouchCatchers()
-        // 매크로 전체 실행 시간 제한: '시간 동안 반복'(초)이 있으면 그것을, 없으면 설정의 분 제한을 쓴다
-        val limitSec = if (config.maxRunSeconds > 0) config.maxRunSeconds else config.maxRunMinutes * 60
+        // 매크로 전체 실행 시간 제한: '시간 동안 반복'과 설정의 '실행 시간 제한' 중 먼저 끝나는 쪽
+        val limitSec = config.limitSec
         runEndAt = if (limitSec > 0) SystemClock.uptimeMillis() + limitSec * 1000L else 0L
         updateInfo()
         if (runEndAt > 0) scheduleTimeCheck()
@@ -3210,7 +3267,20 @@ class ClickService : AccessibilityService() {
         handler.postDelayed({
             if (!running || epoch != runEpoch) return@postDelayed
             if (SystemClock.uptimeMillis() >= runEndAt) {
-                onRunDone("설정한 실행 시간이 지나 정지했습니다")
+                runEndAt = 0L
+                when {
+                    endingPass -> updateInfo() // 이미 종결 동작을 하는 중이면 마저 한다
+                    reachedEnd() -> onRunDone("설정한 실행 시간이 지나 정지했습니다")
+                    else -> {
+                        // 시간으로 끝날 때도 종결 동작은 한 번 실행한다. 돌던 묶음은 dispatchBatch 가 무효로 만든다
+                        timerNext.fill(Long.MAX_VALUE)
+                        activeTimed = -1
+                        timedRepeat = 0
+                        mainResumeAt = 0L
+                        updateInfo()
+                        dispatchBatch()
+                    }
+                }
             } else {
                 updateInfo()
                 scheduleTimeCheck()
@@ -3343,6 +3413,7 @@ class ClickService : AccessibilityService() {
     }
 
     fun stop() {
+        cancelResume()
         if (!running) return
         runLog("■ 정지: $lastStopReason (실행 ${(SystemClock.uptimeMillis() - runStartedAt) / 60_000}분, 보냄=$sentCount 완료=$doneCount 취소=$cancelCount)")
         Store.markRunning(this, false)
@@ -3351,6 +3422,7 @@ class ClickService : AccessibilityService() {
         autoPhase = AutoPhase.NONE
         autoGen++
         autoFireAt = 0L
+        autoTest = false // 시험이 끝난 뒤에도 남으면 다음 실행의 이어하기 계획이 저장되지 않는다
         sessionDone = -1
         removeDiag() // 정지하면 진단 상자도 없앤다
         hideRunNotification()
