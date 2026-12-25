@@ -278,7 +278,7 @@ class ClickService : AccessibilityService() {
 
     // ---- 타이머 자동 세팅 상태
     private enum class AutoPhase(val label: String) {
-        NONE(""), GO("이동"), READ("타이머 읽기"), BACK("복귀"), IDLE("대기"), MAIN("본 매크로")
+        NONE(""), GO("이동"), READ("타이머 읽기"), BACK("복귀"), IDLE("대기"), WAIT("대기 장소로"), MAIN("본 매크로")
     }
     private var autoPhase = AutoPhase.NONE
     private var auto = AutoTimer()
@@ -289,6 +289,10 @@ class ClickService : AccessibilityService() {
     private var autoTries = 0
     /** 복귀 매크로가 끝난 뒤 할 일: true = 본 매크로 시각까지 대기, false = 처음부터 다시 */
     private var autoBackToIdle = false
+    /** 대기 중 매크로를 바퀴 단위로 끝내야 할 때: 늦어도 떠날 시각(0 = 안 씀), 한 바퀴 예상 시간, 시작한 시각 */
+    private var idleLeaveBy = 0L
+    private var idleOneMs = 0L
+    private var idleStartedAt = 0L
     /** 시험 실행: 이동 → 읽기까지만 하고 결과를 보여준다 */
     private var autoTest = false
     private var recorder: Recorder? = null
@@ -1186,6 +1190,7 @@ class ClickService : AccessibilityService() {
                 line(AutoPhase.READ, ""),
                 if (a.backMacro.isEmpty()) null else line(AutoPhase.BACK, a.backMacro),
                 line(AutoPhase.IDLE, a.idleMacro),
+                if (a.leadSec > 0) line(AutoPhase.WAIT, a.waitRoute.ifEmpty { "제자리" }) + " (${Ui.duration(a.leadSec * 1000.0)} 전)" else null,
                 line(AutoPhase.MAIN, a.mainLabel),
                 if (running && autoFireAt > 0L) "본 매크로까지 " + Ui.hms((autoFireAt - SystemClock.uptimeMillis() + 999) / 1000) else null,
             ).joinToString("\n")
@@ -1936,6 +1941,7 @@ class ClickService : AccessibilityService() {
         val offset = Ui.numberField(c, if (a.offsetMs % 1000 == 0) a.offsetMs / 1000 else a.offsetMs / 1000.0, signed = true)
         val settle = Ui.numberField(c, if (a.settleMs % 1000 == 0) a.settleMs / 1000 else a.settleMs / 1000.0, signed = true)
         val retries = Ui.numberField(c, a.retries)
+        val (leadRow, readLead) = hmsRow(c, a.leadSec)
         val hm = Ui.Chips(c, listOf("분:초", "시:분"), if (a.twoIsHourMinute) 1 else 0)
         val (loopRow, loopSw) = Ui.switchRow(c, "끝나면 처음부터 되풀이", "본 매크로가 끝나면 다시 타이머를 읽으러 갑니다", a.loop)
         fun readAuto(): String? {
@@ -1943,16 +1949,19 @@ class ClickService : AccessibilityService() {
             val o = offset.text.toString().ifBlank { "0" }.toDoubleOrNull()
             val w = settle.text.toString().ifBlank { "0" }.toDoubleOrNull()
             val t = retries.text.toString().ifBlank { "0" }.toIntOrNull()
+            val l = readLead()
             return when {
                 r == null || r < 1 -> "본 매크로 반복은 1 이상으로 입력하세요"
                 o == null || o < -3600 || o > 3600 -> "시작 보정은 -3600~3600초로 입력하세요"
                 w == null || w < 0 || w > 120 -> "화면 대기는 0~120초로 입력하세요"
+                l == null || l !in 0..86_400 -> "미리 가 있을 시간은 0~24시간으로 입력하세요"
                 t == null || t !in 0..1000 -> "재시도는 0~1000으로 입력하세요"
                 else -> {
                     a.mainRepeats = r
                     a.offsetMs = Math.round(o * 1000).toInt()
                     a.settleMs = Math.round(w * 1000).toInt()
                     a.retries = t
+                    a.leadSec = l
                     a.twoIsHourMinute = hm.index == 1
                     a.loop = loopSw.isChecked
                     null
@@ -2000,7 +2009,10 @@ class ClickService : AccessibilityService() {
             }, Ui.stepRow(c, "화면 뜨는 시간 (초)", settle, 1, 0, 120), Ui.stepRow(c, "못 읽으면 재시도 (번)", retries, 1, 0, 1000)))
             addView(step(3, "원래 화면으로 돌아오는 매크로", pickerButton(c, none("복귀 없음"), a.backMacro, "복귀 매크로") { a.backMacro = it }))
             addView(step(4, "기다리는 동안 돌릴 매크로", pickerButton(c, none("가만히 대기"), a.idleMacro, "대기 중 매크로") { a.idleMacro = it }))
-            addView(step(5, "시간이 되면 실행할 매크로", pickerButton(c, none(if (saved) "이 매크로 ($current)" else "이 매크로"), a.mainMacro, "본 매크로") { a.mainMacro = it },
+            addView(step(5, "미리 대기 장소에 가 있기", Ui.label(c, "본 매크로보다 얼마나 먼저 (모두 0 = 끔)"), leadRow,
+                pickerButton(c, none("타이머를 읽은 위치로 (이동 매크로)"), a.waitMacro, "대기 장소로 가는 매크로") { a.waitMacro = it },
+                Ui.hint(c, "시간은 마음대로 바꿀 수 있습니다. 기다리는 동안 돌릴 매크로의 한 바퀴 시간을 계산해서, 한 바퀴 더 돌면 이 시간을 넘길 때는 더 돌지 않고 대기 장소로 갑니다.\n예: 타이머 33분, 한 바퀴 10분, 20분 전 → 한 바퀴만 돌고 갑니다.")))
+            addView(step(6, "시간이 되면 실행할 매크로", pickerButton(c, none(if (saved) "이 매크로 ($current)" else "이 매크로"), a.mainMacro, "본 매크로") { a.mainMacro = it },
                 Ui.stepRow(c, "반복 (회)", mainRep, 1, 1), Ui.stepRow(c, "시작 보정 (초)\n-1 = 1초 먼저", offset, 1, -3600, 3600)))
             addView(loopRow)
             addView(Ui.button(c, "이동부터 읽기까지 시험하기") {
@@ -2765,7 +2777,7 @@ class ClickService : AccessibilityService() {
         if (running) return
         val a = config.auto.copy()
         val names = Store.macroNames(this)
-        val missing = listOf(a.goMacro, a.backMacro, a.idleMacro, a.mainMacro).filter { it.isNotEmpty() && it !in names }
+        val missing = listOf(a.goMacro, a.backMacro, a.idleMacro, a.waitMacro, a.mainMacro).filter { it.isNotEmpty() && it !in names }
         val problem = when {
             !a.hasRegion -> "⏰ 예약 → 타이머 자동에서 '타이머 위치'를 먼저 지정하세요"
             !test && a.mainMacro.isEmpty() && config.points.isEmpty() -> "⏰ 예약 → 타이머 자동에서 '시간이 되면 실행할 매크로'를 고르세요"
@@ -2822,7 +2834,9 @@ class ClickService : AccessibilityService() {
         when (autoPhase) {
             AutoPhase.GO -> autoRead()
             AutoPhase.BACK -> if (autoBackToIdle) autoIdle() else autoGo()
-            AutoPhase.IDLE -> waitUntil(autoFireAt) // 대기 중 매크로가 시간 제한 등으로 먼저 끝남
+            // 한 바퀴 더 돌 시간이 없거나, 대기 중 매크로가 시간 제한 등으로 먼저 끝남
+            AutoPhase.IDLE -> if (auto.leadSec > 0) autoGoWait() else waitUntil(autoFireAt)
+            AutoPhase.WAIT -> autoHold()
             AutoPhase.MAIN -> {
                 planResumes = 0
                 persistPlan()
@@ -2869,7 +2883,52 @@ class ClickService : AccessibilityService() {
         autoFireAt = end + auto.offsetMs
         Toast.makeText(this, "타이머 ${Ui.hms(left)} → '${auto.mainLabel}' 예약", Toast.LENGTH_SHORT).show()
         autoBackToIdle = true
+        // 돌아가 봐야 한 바퀴도 못 돌고 다시 와야 하면, 타이머를 읽은 이 자리에서 그대로 기다린다
+        if (auto.leadSec > 0 && auto.waitMacro.isEmpty() &&
+            SystemClock.uptimeMillis() + macroMs(auto.backMacro) + (idleCycleMs() ?: 0L) > leaveBy()) {
+            runLog("⏲ 한 바퀴 돌 시간이 없어 이 자리에서 대기 (${Ui.hms(left)} 남음)")
+            autoHold()
+            return
+        }
         if (auto.backMacro.isEmpty()) autoIdle() else autoRunMacro(AutoPhase.BACK, auto.backMacro, null)
+    }
+
+    /** 매크로를 끝까지 한 번 실행하는 데 걸리는 예상 시간(ms) */
+    private fun macroMs(name: String): Long {
+        val c = (if (name.isEmpty()) null else loadRunMacro(name)) ?: return 0L
+        val all = (Store.cycleMs(c, c) ?: 0.0) * c.repeat.coerceAtLeast(1)
+        val limit = if (c.maxRunSeconds > 0) c.maxRunSeconds * 1000.0 else if (c.maxRunMinutes > 0) c.maxRunMinutes * 60_000.0 else all
+        return minOf(all, limit).toLong()
+    }
+
+    /** 대기 중 매크로 한 바퀴의 예상 시간(ms). 매크로가 없거나 바퀴가 없으면 null */
+    private fun idleCycleMs(): Long? =
+        (if (auto.idleMacro.isEmpty()) null else loadRunMacro(auto.idleMacro))?.let { Store.cycleMs(it, it)?.toLong() }
+
+    /** 정한 시간 전에 대기 장소에 닿으려면 늦어도 출발해야 하는 시각 */
+    private fun leaveBy(): Long = autoFireAt - auto.leadSec * 1000L - macroMs(auto.waitRoute)
+
+    /** 대기 중 매크로: 한 바퀴를 막 끝낸 시각 at 에서 한 바퀴를 더 돌면 늦는가. */
+    private fun lastIdleCycle(at: Long): Boolean {
+        if (autoPhase != AutoPhase.IDLE || idleLeaveBy == 0L || cycle <= 0) return false
+        // 기기가 느려 예상보다 오래 걸리면 실제로 걸린 평균을 쓴다
+        val one = maxOf(idleOneMs, (at - idleStartedAt) / cycle)
+        if (at + one <= idleLeaveBy) return false
+        runLog("⏲ ${cycle}바퀴 돌고 멈춤 (한 바퀴 ${Ui.hms(one / 1000)}, 본 매크로까지 ${Ui.hms((autoFireAt - at) / 1000)})")
+        return true
+    }
+
+    /** 대기 장소로 간다. 가는 도중에 시간이 되면 도착한 다음 본 매크로를 실행한다. */
+    private fun autoGoWait() {
+        endCurrentRun()
+        if (auto.waitRoute.isEmpty()) autoHold() else autoRunMacro(AutoPhase.WAIT, auto.waitRoute, null)
+    }
+
+    /** 대기 장소에서 본 매크로 시각까지 가만히 기다린다. */
+    private fun autoHold() {
+        enterPhase(AutoPhase.WAIT)
+        waitUntil(autoFireAt)
+        autoTick()
     }
 
     private fun autoReadFailed(text: String) {
@@ -2889,14 +2948,26 @@ class ClickService : AccessibilityService() {
     private fun autoIdle() {
         val now = SystemClock.uptimeMillis()
         if (autoFireAt <= now) { autoMain(); return }
+        idleLeaveBy = 0L
+        var cutAt = Long.MAX_VALUE // 바퀴를 셀 수 없으면 이 시각에 바로 끊고 대기 장소로 간다
+        if (auto.leadSec > 0) {
+            val by = leaveBy()
+            val one = idleCycleMs()
+            if (now + (one ?: 0L) > by) { autoGoWait(); return }
+            if (one == null) cutAt = by else { idleLeaveBy = by; idleOneMs = one; idleStartedAt = now }
+        }
         if (auto.idleMacro.isNotEmpty()) autoRunMacro(AutoPhase.IDLE, auto.idleMacro, 0)
         else { enterPhase(AutoPhase.IDLE); waitUntil(autoFireAt) }
-        if (!running) return
+        if (running) autoTick(cutAt)
+    }
+
+    private fun autoTick(cutAt: Long = Long.MAX_VALUE) {
         val gen = autoGen
         fun tick() {
             if (!running || gen != autoGen) return
             val rest = autoFireAt - SystemClock.uptimeMillis()
             if (rest <= 0) { autoMain(); return }
+            if (SystemClock.uptimeMillis() >= cutAt) { autoGoWait(); return }
             updateInfo()
             handler.postDelayed({ tick() }, minOf(rest, 1000L))
         }
@@ -3513,6 +3584,7 @@ class ClickService : AccessibilityService() {
             // 이번 바퀴에 실행할 게 하나도 없으면(그룹이 모두 건너뜀 등) 바퀴만 넘긴다
             if (activeTimed < 0 && order.size == 0) {
                 cycle++
+                if (!endingPass && lastIdleCycle(now + t)) activeRepeat = cycle
                 if (endingPass || activeRepeat in 1..cycle) {
                     if (reachedEnd()) { finished = true; break }
                     continue // 종결 패스 시작됨
@@ -3618,6 +3690,7 @@ class ClickService : AccessibilityService() {
                     if (index >= order.size) {
                         index = 0
                         cycle++
+                        if (!endingPass && lastIdleCycle(now + t + duration + gap)) activeRepeat = cycle
                         if (endingPass || activeRepeat in 1..cycle) {
                             if (reachedEnd()) finished = true
                         } else {

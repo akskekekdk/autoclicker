@@ -31,7 +31,14 @@ data class AutoTimer(
     var retries: Int = 3,
     /** 본 매크로가 끝나면 처음부터 되풀이할지 */
     var loop: Boolean = true,
+    /** 본 매크로보다 이만큼(초) 전에는 대기 장소에 가 있는다. 0 = 끔 (시간이 될 때까지 대기 중 매크로를 돌린다) */
+    var leadSec: Int = 0,
+    /** 대기 장소로 가는 매크로 (빈 문자열 = 타이머를 읽은 위치, 곧 이동 매크로) */
+    var waitMacro: String = "",
 ) {
+    /** 대기 장소로 갈 때 돌릴 매크로. 빈 문자열이면 움직일 필요가 없다 */
+    val waitRoute get() = waitMacro.ifEmpty { goMacro }
+
     val mainLabel get() = mainMacro.ifEmpty { "이 매크로" }
 
     val hasRegion get() = right - left >= 8 && bottom - top >= 8
@@ -44,13 +51,14 @@ data class AutoTimer(
         return Rect(left * w / screenW, top * h / screenH, right * w / screenW, bottom * h / screenH)
     }
 
-    fun usesMacro(name: String) = name == goMacro || name == backMacro || name == idleMacro || name == mainMacro
+    fun usesMacro(name: String) = name == goMacro || name == backMacro || name == idleMacro || name == mainMacro || name == waitMacro
 
     fun renameMacro(old: String, new: String) {
         if (goMacro == old) goMacro = new
         if (backMacro == old) backMacro = new
         if (idleMacro == old) idleMacro = new
         if (mainMacro == old) mainMacro = new
+        if (waitMacro == old) waitMacro = new
     }
 
     fun toJson(): JSONObject = JSONObject()
@@ -58,7 +66,7 @@ data class AutoTimer(
         .put("main", mainMacro).put("mainRepeats", mainRepeats)
         .put("l", left).put("t", top).put("r", right).put("b", bottom).put("sw", screenW).put("sh", screenH)
         .put("offsetMs", offsetMs).put("hm", twoIsHourMinute).put("settleMs", settleMs)
-        .put("retries", retries).put("loop", loop)
+        .put("retries", retries).put("loop", loop).put("lead", leadSec).put("wait", waitMacro)
 
     companion object {
         fun fromJson(o: JSONObject) = AutoTimer(
@@ -68,6 +76,7 @@ data class AutoTimer(
             o.optInt("offsetMs", 0).coerceIn(-3_600_000, 3_600_000), o.optBoolean("hm", false),
             o.optInt("settleMs", 1500).coerceIn(0, 120_000),
             o.optInt("retries", 3).coerceIn(0, 1000), o.optBoolean("loop", true),
+            o.optInt("lead", 0).coerceIn(0, 86_400), o.optString("wait"),
         )
     }
 }
