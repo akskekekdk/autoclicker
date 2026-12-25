@@ -37,9 +37,9 @@ class UpdateReceiver : BroadcastReceiver() {
     }
 
     private fun isEnabled(ctx: Context): Boolean {
-        val me = ComponentName(ctx, ClickService::class.java).flattenToString()
+        val me = ComponentName(ctx, ClickService::class.java)
         val cur = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
-        return cur.split(':').contains(me)
+        return cur.split(':').any { ComponentName.unflattenFromString(it) == me }
     }
 
     private fun notifyEnable(ctx: Context) =

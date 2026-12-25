@@ -284,6 +284,58 @@ object Store {
         }
     }
 
+    // --------------------------------------------------------------- 묶음(그룹) 유지
+    /** i번 포인트가 속한 묶음의 머리 번호 (묶음이 아니면 i 자신). 화면의 묶음 번호와 같은 기준. */
+    private fun groupHead(points: List<ClickPoint>, i: Int): Int {
+        var h = 0
+        while (h < points.size) {
+            val size = points[h].groupSize.coerceAtLeast(1)
+            if (i < h + size) return h
+            h += size
+        }
+        return i
+    }
+
+    /**
+     * i번 포인트를 지우고, 묶음에 속해 있었으면 묶음 크기도 하나 줄인다.
+     * (안 그러면 묶음 밖에 있던 다음 포인트가 묶음으로 딸려 들어온다.) 되돌리는 함수를 함께 돌려준다.
+     */
+    fun removePoint(points: MutableList<ClickPoint>, i: Int): () -> Unit {
+        val head = groupHead(points, i)
+        val headPoint = points[head]
+        val p = points.removeAt(i)
+        if (headPoint.groupSize <= 1) return { points.add(i.coerceIn(0, points.size), p) }
+        if (head != i) {
+            headPoint.groupSize--
+            return {
+                points.add(i.coerceIn(0, points.size), p)
+                if (points.any { it === headPoint }) headPoint.groupSize++
+            }
+        }
+        // 머리를 지우면 다음 포인트가 묶음의 새 머리가 된다
+        val next = points.getOrNull(i) ?: return { points.add(i.coerceIn(0, points.size), p) }
+        val oldSize = next.groupSize
+        val oldRepeat = next.groupRepeat
+        next.groupSize = p.groupSize - 1
+        next.groupRepeat = p.groupRepeat
+        return {
+            next.groupSize = oldSize
+            next.groupRepeat = oldRepeat
+            points.add(i.coerceIn(0, points.size), p)
+        }
+    }
+
+    /** 남은 포인트 수보다 크게 잡힌 묶음을 실제 크기로 줄인다 (새 포인트가 묶음에 저절로 들어가지 않게). */
+    fun trimLastGroup(points: List<ClickPoint>) {
+        if (points.isEmpty()) return
+        val h = groupHead(points, points.lastIndex)
+        points[h].groupSize = points[h].groupSize.coerceAtMost(points.size - h).coerceAtLeast(1)
+    }
+
+    /** 시·분·초를 초로. 너무 큰 값은 숫자가 넘쳐 음수가 되지 않게 약 1년으로 제한한다. */
+    fun hmsToSec(h: Int, m: Int, s: Int): Int =
+        (h * 3600L + m * 60L + s).coerceIn(0L, 366L * 24 * 3600).toInt()
+
     // --------------------------------------------------------------- macros
     // 매크로 = 포인트 목록과 실행 설정(반복 횟수·반복 사이 대기·실행 시간 제한·누르는 시간·시작 대기)의 이름 붙은 사본.
     // 화면 터치 정지, 패널 방향 같은 앱 전체 설정은 매크로에 포함하지 않는다.
@@ -530,7 +582,7 @@ object Store {
                 p.optInt("intervalSec", 0).coerceAtLeast(0),
                 p.optInt("durationSec", 0).coerceAtLeast(0),
                 p.optInt("groupSize", 1).coerceAtLeast(1),
-                p.optInt("groupRepeat", 1).coerceAtLeast(1),
+                p.optInt("groupRepeat", 1).coerceIn(1, 100_000),
                 p.optBoolean("ending", false),
                 p.optInt("randomPercent", 0).coerceIn(0, 100),
                 p.optInt("repeatSec", 0).coerceAtLeast(0),

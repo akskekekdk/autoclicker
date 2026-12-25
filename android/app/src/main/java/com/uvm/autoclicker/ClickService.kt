@@ -110,11 +110,13 @@ class ClickService : AccessibilityService() {
 
     private lateinit var wm: WindowManager
     private val handler = Handler(Looper.getMainLooper())
+    /** 인터넷 결과 전달용. handler 는 정지할 때 대기 작업을 모두 지우므로, 결과가 함께 사라지지 않게 따로 둔다 */
+    private val uiHandler = Handler(Looper.getMainLooper())
 
     private var config = Config()
     private val markers = mutableListOf<Marker>()
-    /** 삭제 되돌리기용: 최근에 지운 포인트 (원래 위치, 포인트) */
-    private val deletedStack = ArrayDeque<Pair<Int, ClickPoint>>()
+    /** 삭제 되돌리기용: 최근에 지운 포인트를 되살리는 함수들 */
+    private val deletedStack = ArrayDeque<() -> Unit>()
     /** 종료 매크로 포인트의 미리보기 마커(검정, 터치 안 됨) */
     private val previewMarkers = mutableListOf<View>()
 
@@ -484,7 +486,7 @@ class ClickService : AccessibilityService() {
     private fun refreshLicense(onDone: ((Boolean?) -> Unit)? = null) {
         Thread {
             val result = License.refresh(this)
-            handler.post { onDone?.invoke(result) }
+            uiHandler.post { onDone?.invoke(result) }
         }.start()
     }
 
@@ -590,6 +592,7 @@ class ClickService : AccessibilityService() {
     fun reload() {
         stop()
         config = Store.load(this)
+        deletedStack.clear() // 설정을 새로 읽으면 포인트 객체가 바뀌어 예전 되돌리기가 맞지 않는다
         removeDiag() // 설정 저장/새로고침 때 진단 상자를 없앤다 (다음 실행에서 진단 켜져 있으면 다시 뜸)
         if (panel != null) rebuildMarkers()
     }
@@ -1147,7 +1150,7 @@ class ClickService : AccessibilityService() {
                 val mv = m.text.toString().ifBlank { "0" }.toIntOrNull()
                 val sv = sec.text.toString().ifBlank { "0" }.toIntOrNull()
                 if (hv == null || mv == null || sv == null || hv < 0 || mv < 0 || sv < 0) null
-                else hv * 3600 + mv * 60 + sv
+                else Store.hmsToSec(hv, mv, sv)
             }
             return row to read
         }
@@ -1268,7 +1271,7 @@ class ClickService : AccessibilityService() {
                 text = "삭제"
                 setOnClickListener {
                     if (curIndex in config.points.indices) {
-                        pushDeleted(curIndex, config.points.removeAt(curIndex))
+                        pushDeleted(Store.removePoint(config.points, curIndex))
                         saveConfig()
                         rebuildMarkers()
                         Toast.makeText(this@ClickService, "삭제됨 (－ 길게 누르면 되돌리기)", Toast.LENGTH_SHORT).show()
@@ -1332,7 +1335,7 @@ class ClickService : AccessibilityService() {
                     Toast.makeText(this, "그룹 수와 묶음 반복은 1 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
                 } else {
                     point.groupSize = groupSizeInput.text.toString().toInt()
-                    point.groupRepeat = groupRepeatInput.text.toString().toInt()
+                    point.groupRepeat = groupRepeatInput.text.toString().toInt().coerceAtMost(100_000)
                     point.action = selectedAction()
                     point.swipeDp = dist
                     point.swipeMs = swipeMs
@@ -1468,6 +1471,7 @@ class ClickService : AccessibilityService() {
         // 마지막 포인트의 대기·횟수·확률·동작만 이어받고, 예약/종결/그룹은 끈 '보통 포인트'로 만든다.
         // (예약·종결·그룹이 실수로 딸려와 "지정했는데 동작 안 함"이 생기던 문제 방지)
         val last = config.points.lastOrNull()
+        Store.trimLastGroup(config.points)
         config.points.add(
             if (last != null) ClickPoint(
                 x, y,
@@ -1482,15 +1486,14 @@ class ClickService : AccessibilityService() {
 
     private fun removeLastPoint() {
         if (running || config.points.isEmpty()) return
-        val i = config.points.lastIndex
-        pushDeleted(i, config.points.removeAt(i))
+        pushDeleted(Store.removePoint(config.points, config.points.lastIndex))
         saveConfig()
         rebuildMarkers()
         Toast.makeText(this, "삭제됨 (－ 길게 누르면 되돌리기)", Toast.LENGTH_SHORT).show()
     }
 
-    private fun pushDeleted(index: Int, point: ClickPoint) {
-        deletedStack.addLast(index to point)
+    private fun pushDeleted(restore: () -> Unit) {
+        deletedStack.addLast(restore)
         while (deletedStack.size > 20) deletedStack.removeFirst()
     }
 
@@ -1502,8 +1505,7 @@ class ClickService : AccessibilityService() {
             Toast.makeText(this, "되돌릴 삭제가 없습니다", Toast.LENGTH_SHORT).show()
             return
         }
-        val (index, point) = last
-        config.points.add(index.coerceIn(0, config.points.size), point)
+        last()
         saveConfig()
         rebuildMarkers()
         Toast.makeText(this, "되돌렸습니다", Toast.LENGTH_SHORT).show()
@@ -1567,7 +1569,7 @@ class ClickService : AccessibilityService() {
                         Toast.makeText(this, "0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
                     } else {
                         config.repeat = rp
-                        config.maxRunSeconds = h * 3600 + m * 60 + s
+                        config.maxRunSeconds = Store.hmsToSec(h, m, s)
                         saveConfig()
                         val msg = when {
                             config.maxRunSeconds > 0 -> "${h}시 ${m}분 ${s}초 동안 반복"
@@ -1685,7 +1687,7 @@ class ClickService : AccessibilityService() {
                             return@setPositiveButton
                         }
                         val rp = if (infinite) 0 else rpField
-                        newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rp, r.macro()))
+                        newSessions.add(RunSession(Store.hmsToSec(hv, mv, sv), rp, r.macro()))
                     }
                     newSessions.sortBy { it.startSec }
                     val ka = keepAlive.text.toString().ifBlank { "0" }.toIntOrNull()
@@ -1844,7 +1846,7 @@ class ClickService : AccessibilityService() {
         Toast.makeText(this, "번호 받는 중…", Toast.LENGTH_SHORT).show()
         Thread {
             val n = MacroShare.upload(this, code)
-            handler.post {
+            uiHandler.post {
                 if (n == null) {
                     Toast.makeText(this, (if (MacroShare.lastStatus == 403) "이 기기는 번호 서버를 쓸 수 없습니다 (승인된 기기만 가능)" else "번호를 받지 못했습니다 (인터넷 확인)"), Toast.LENGTH_LONG).show()
                 } else {
@@ -1891,7 +1893,7 @@ class ClickService : AccessibilityService() {
                         Toast.makeText(this, "번호로 불러오는 중…", Toast.LENGTH_SHORT).show()
                         Thread {
                             val code = MacroShare.fetch(this, input)
-                            handler.post {
+                            uiHandler.post {
                                 if (code == null) Toast.makeText(this, (if (MacroShare.lastStatus == 403) "이 기기는 번호 서버를 쓸 수 없습니다 (승인된 기기만 가능)" else "그 번호의 매크로를 찾지 못했습니다 (번호·인터넷 확인)"), Toast.LENGTH_LONG).show()
                                 else importMacroText(code)
                             }
@@ -1913,7 +1915,7 @@ class ClickService : AccessibilityService() {
         Toast.makeText(this, "목록 불러오는 중…", Toast.LENGTH_SHORT).show()
         Thread {
             val list = MacroShare.list()
-            handler.post {
+            uiHandler.post {
                 if (list == null) {
                     Toast.makeText(this, "목록을 불러오지 못했습니다 (인터넷 확인)", Toast.LENGTH_LONG).show()
                 } else if (list.isEmpty()) {
@@ -1925,7 +1927,7 @@ class ClickService : AccessibilityService() {
                             .setItems(list.map { it.label }.toTypedArray()) { _, which ->
                                 Thread {
                                     val code = MacroShare.fetchFile(list[which].file)
-                                    handler.post {
+                                    uiHandler.post {
                                         if (code == null) Toast.makeText(this, "받지 못했습니다", Toast.LENGTH_LONG).show()
                                         else importMacroText(code)
                                     }

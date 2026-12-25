@@ -470,7 +470,7 @@ class SettingsActivity : Activity() {
                 setOnClickListener {
                     save()
                     if (i !in config.points.indices) return@setOnClickListener
-                    config.points.removeAt(i)
+                    Store.removePoint(config.points, i)
                     Store.save(this@SettingsActivity, config)
                     ClickService.instance?.reload()
                     renderPoints()
@@ -577,8 +577,8 @@ class SettingsActivity : Activity() {
         }
         latest.repeat = repeat
         latest.loopDelayMs = loopDelay
-        latest.maxRunMinutes = limitHours * 60 + limitMinutes
-        latest.startDelaySec = startH * 3600 + startM * 60 + startS
+        latest.maxRunMinutes = Store.hmsToSec(limitHours, limitMinutes, 0) / 60
+        latest.startDelaySec = Store.hmsToSec(startH, startM, startS)
         val newSessions = mutableListOf<RunSession>()
         for (i in sessionRows.indices) {
             val (h, m, sec) = sessionRows[i]
@@ -590,7 +590,7 @@ class SettingsActivity : Activity() {
                 Toast.makeText(this, "예약 세션: 시간과 횟수는 0 이상(횟수 0 = 무한)으로 입력하세요", Toast.LENGTH_SHORT).show()
                 return false
             }
-            newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rep, sessionMacros.getOrNull(i) ?: ""))
+            newSessions.add(RunSession(Store.hmsToSec(hv, mv, sv), rep, sessionMacros.getOrNull(i) ?: ""))
         }
         newSessions.sortBy { it.startSec }
         latest.sessions = newSessions

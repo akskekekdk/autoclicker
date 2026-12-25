@@ -22,12 +22,13 @@ object AutoEnable {
         if (ctx.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") != PackageManager.PERMISSION_GRANTED) return false
         return try {
             val cr = ctx.contentResolver
-            val me = ComponentName(ctx, ClickService::class.java).flattenToString()
+            val comp = ComponentName(ctx, ClickService::class.java)
+            val me = comp.flattenToString()
             val cur = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
             val list = cur.split(':').filter { it.isNotEmpty() }
             // 이미 목록에 있는데 서비스가 안 떠 있으면(강제 종료 등) 껐다 켜서 다시 연결시킨다
-            val without = list.filter { it != me }
-            if (list.contains(me)) {
+            val without = list.filter { ComponentName.unflattenFromString(it) != comp } // 짧은 표기(패키지/.ClickService)도 같은 것으로 본다
+            if (without.size != list.size) {
                 Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, without.joinToString(":"))
             }
             Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, (without + me).joinToString(":"))
