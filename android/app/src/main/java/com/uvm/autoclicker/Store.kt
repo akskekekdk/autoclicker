@@ -32,7 +32,8 @@ enum class Action(val label: String, val arrow: String) {
 
 /** 예약 세션: ▶을 누르고 startSec초 뒤에 매크로 전체를 repeats번 반복 실행 */
 /** 예약 세션 하나: startSec 뒤에 macro(빈 문자열=현재 매크로)를 repeats회 실행한다. */
-data class RunSession(var startSec: Int = 0, var repeats: Int = 1, var macro: String = "")
+/** afterPrev=true(이어달리기)면 앞 예약이 끝난 뒤 startSec 초 있다가 실행한다. */
+data class RunSession(var startSec: Int = 0, var repeats: Int = 1, var macro: String = "", var afterPrev: Boolean = false)
 
 const val DEFAULT_SWIPE_DP = 300
 const val DEFAULT_SWIPE_MS = 400L
@@ -59,13 +60,8 @@ data class ClickPoint(
     var startSec: Int = 0,
     var intervalSec: Int = 0,
     var durationSec: Int = 0,
-    /**
-     * 그룹 묶기: groupSize>1이면 이 포인트부터 groupSize개를 한 묶음으로 본다.
-     * 묶음은 전체를 groupRepeat번 반복하고, 묶음 안 각 포인트는 자기 확률(chance)로 터치 여부를 따로 정한다.
-     * 묶음에 속한 뒤 포인트들은 개별 차례에서 실행되지 않는다.
-     */
-    var groupSize: Int = 1,
-    var groupRepeat: Int = 1,
+    /** 이 포인트에서 시작하는 반복 구간들 (바깥 것부터). 구간 안에 구간을 넣을 수 있다. */
+    var loops: List<Loop> = emptyList(),
     /** 종결 동작: 전체 반복이 끝난 뒤 한 번만, 종결 포인트끼리 순서대로 실행 */
     var ending: Boolean = false,
     /** 이 포인트의 대기 시간을 ±이 퍼센트만큼 무작위로 흔든다 (0 = 끔). 매크로마다 따로 저장된다. */
@@ -131,6 +127,10 @@ data class Config(
     var tapJitter: Boolean = true,
     /** 포인트 강조(깜빡임)를 기본 꺼짐으로 한 번 바꿨는지 */
     var highlightOffApplied: Boolean = false,
+    /** 예약을 기다리는 동안 화면을 어둡게(밝기 5%) 할지. 화면이 꺼진 것으로 오해하기 쉬워 기본은 끔 */
+    var dimWhileWaiting: Boolean = false,
+    /** 앱이 갑자기 죽었다가 다시 켜지면 남은 예약을 이어서 실행할지 */
+    var autoResume: Boolean = true,
 )
 
 object Store {
@@ -285,52 +285,49 @@ object Store {
     }
 
     // --------------------------------------------------------------- 묶음(그룹) 유지
-    /** i번 포인트가 속한 묶음의 머리 번호 (묶음이 아니면 i 자신). 화면의 묶음 번호와 같은 기준. */
-    private fun groupHead(points: List<ClickPoint>, i: Int): Int {
-        var h = 0
-        while (h < points.size) {
-            val size = points[h].groupSize.coerceAtLeast(1)
-            if (i < h + size) return h
-            h += size
-        }
-        return i
-    }
-
     /**
-     * i번 포인트를 지우고, 묶음에 속해 있었으면 묶음 크기도 하나 줄인다.
-     * (안 그러면 묶음 밖에 있던 다음 포인트가 묶음으로 딸려 들어온다.) 되돌리는 함수를 함께 돌려준다.
+     * i번 포인트를 지우고, 그 포인트가 든 반복 구간도 하나씩 줄인다.
+     * (안 그러면 구간 밖에 있던 다음 포인트가 딸려 들어온다.) 되돌리는 함수를 함께 돌려준다.
      */
     fun removePoint(points: MutableList<ClickPoint>, i: Int): () -> Unit {
-        val head = groupHead(points, i)
-        val headPoint = points[head]
+        fun state() = points.map { System.identityHashCode(it) to it.loops }
+        val before = Loops.spans(points)
+        val oldLoops = points.map { it.loops }
         val p = points.removeAt(i)
-        if (headPoint.groupSize <= 1) return { points.add(i.coerceIn(0, points.size), p) }
-        if (head != i) {
-            headPoint.groupSize--
-            return {
-                points.add(i.coerceIn(0, points.size), p)
-                if (points.any { it === headPoint }) headPoint.groupSize++
+        Loops.set(points, before.mapNotNull { s ->
+            when {
+                s.to < i -> s
+                s.from > i -> s.copy(from = s.from - 1, to = s.to - 1)
+                s.from == s.to -> null
+                else -> s.copy(to = s.to - 1)
             }
-        }
-        // 머리를 지우면 다음 포인트가 묶음의 새 머리가 된다
-        val next = points.getOrNull(i) ?: return { points.add(i.coerceIn(0, points.size), p) }
-        val oldSize = next.groupSize
-        val oldRepeat = next.groupRepeat
-        next.groupSize = p.groupSize - 1
-        next.groupRepeat = p.groupRepeat
+        })
+        val after = state()
         return {
-            next.groupSize = oldSize
-            next.groupRepeat = oldRepeat
-            points.add(i.coerceIn(0, points.size), p)
+            val at = i.coerceIn(0, points.size)
+            if (state() == after) {
+                points.add(at, p)
+                points.forEachIndexed { k, q -> q.loops = oldLoops[k] }
+            } else {
+                // 그 사이 다른 것이 바뀌었으면 지금 구간을 그대로 두고 자리만 끼워 넣는다
+                val now = Loops.spans(points)
+                points.add(at, p)
+                Loops.set(points, now.map { s ->
+                    if (s.to < at) s else if (s.from >= at) s.copy(from = s.from + 1, to = s.to + 1) else s.copy(to = s.to + 1)
+                })
+            }
         }
     }
 
-    /** 남은 포인트 수보다 크게 잡힌 묶음을 실제 크기로 줄인다 (새 포인트가 묶음에 저절로 들어가지 않게). */
-    fun trimLastGroup(points: List<ClickPoint>) {
-        if (points.isEmpty()) return
-        val h = groupHead(points, points.lastIndex)
-        points[h].groupSize = points[h].groupSize.coerceAtMost(points.size - h).coerceAtLeast(1)
+    /** 순서를 바꾼다. 반복 구간은 번호에 붙어 있으므로(예: 1~3번) 그대로 두고 포인트만 옮긴다. */
+    fun movePoint(points: MutableList<ClickPoint>, from: Int, to: Int) {
+        val spans = Loops.spans(points)
+        points.add(to, points.removeAt(from))
+        Loops.set(points, spans)
     }
+
+    /** 남은 포인트 수보다 크게 잡힌 구간을 실제 크기로 줄인다 (새 포인트가 구간에 저절로 들어가지 않게). */
+    fun trimLoops(points: List<ClickPoint>) = Loops.set(points, Loops.spans(points))
 
     /** 시·분·초를 초로. 너무 큰 값은 숫자가 넘쳐 음수가 되지 않게 약 1년으로 제한한다. */
     fun hmsToSec(h: Int, m: Int, s: Int): Int =
@@ -349,6 +346,20 @@ object Store {
 
     fun macroNames(ctx: Context): List<String> = macros(ctx).keys().asSequence().toList().sorted()
 
+    /** 목록에 보여줄 매크로별 짧은 설명 */
+    fun macroInfo(ctx: Context): Map<String, String> {
+        val all = macros(ctx)
+        return all.keys().asSequence().associateWith { k ->
+            val m = all.optJSONObject(k) ?: return@associateWith ""
+            val n = m.optJSONArray("points")?.length() ?: 0
+            val sec = m.optInt("maxRunSeconds", 0)
+            val rep = m.optInt("repeat", 0)
+            val sessions = m.optJSONArray("sessions")?.length() ?: 0
+            "포인트 ${n}개 · " + (if (sec > 0) "${Ui.hms(sec.toLong())} 동안" else if (rep == 0) "무한" else "${rep}회") +
+                if (sessions > 0) " · 예약 ${sessions}개" else ""
+        }
+    }
+
     fun saveMacro(ctx: Context, name: String, cfg: Config) {
         val (w, h) = curScreen(ctx)
         if (w > 0 && h > 0) { cfg.screenW = w; cfg.screenH = h; cfg.screenReal = true } // 만든 해상도 기록
@@ -360,6 +371,55 @@ object Store {
         val all = macros(ctx).apply { remove(name) }
         prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
         setFavorite(ctx, name, false) // 삭제한 매크로는 즐겨찾기에서도 뺀다
+    }
+
+    /** 겹치지 않는 매크로 이름을 만든다: "이름", "이름 (2)", "이름 (3)" … */
+    fun freeMacroName(ctx: Context, base: String): String {
+        val names = macroNames(ctx).toSet()
+        if (base !in names) return base
+        var n = 2
+        while ("$base ($n)" in names) n++
+        return "$base ($n)"
+    }
+
+    /** 저장된 매크로를 그대로 복사한다. 새 이름을 돌려주고, 원본이 없으면 null. */
+    fun copyMacro(ctx: Context, name: String): String? {
+        val all = macros(ctx)
+        val src = all.optJSONObject(name) ?: return null
+        val to = freeMacroName(ctx, "$name 복사본")
+        all.put(to, JSONObject(src.toString()).put("currentMacro", to))
+        prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
+        return to
+    }
+
+    /**
+     * 매크로 이름을 바꾸고, 그 매크로를 쓰는 예약(현재 설정·다른 매크로 안의 예약)과
+     * 즐겨찾기·타이머 자동 세팅도 새 이름으로 바꾼다. 같은 이름이 이미 있으면 false.
+     */
+    fun renameMacro(ctx: Context, old: String, new: String, cfg: Config): Boolean {
+        val all = macros(ctx)
+        val src = all.optJSONObject(old) ?: return false
+        if (old == new) return true
+        if (all.has(new)) return false
+        all.remove(old)
+        all.put(new, src)
+        all.keys().asSequence().toList().forEach { k ->
+            val m = all.optJSONObject(k) ?: return@forEach
+            if (m.optString("currentMacro") == old) m.put("currentMacro", new)
+            val s = m.optJSONArray("sessions") ?: return@forEach
+            for (i in 0 until s.length()) {
+                val so = s.optJSONObject(i) ?: continue
+                if (so.optString("macro") == old) so.put("macro", new)
+            }
+        }
+        prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
+        if (isFavorite(ctx, old)) { setFavorite(ctx, old, false); setFavorite(ctx, new, true) }
+        val auto = loadAuto(ctx)
+        if (auto.usesMacro(old)) { auto.renameMacro(old, new); saveAuto(ctx, auto) }
+        cfg.sessions.forEach { if (it.macro == old) it.macro = new }
+        if (cfg.currentMacro == old) cfg.currentMacro = new
+        save(ctx, cfg)
+        return true
     }
 
     // ------------------------------------------------------------- favorites
@@ -563,6 +623,74 @@ object Store {
         return true
     }
 
+    private fun sessionsToJson(list: List<RunSession>) = JSONArray().apply {
+        list.forEach {
+            put(JSONObject().put("startSec", it.startSec).put("repeats", it.repeats).put("macro", it.macro).put("afterPrev", it.afterPrev))
+        }
+    }
+
+    private fun sessionsFromJson(a: JSONArray?): MutableList<RunSession> = MutableList(a?.length() ?: 0) { i ->
+        val so = a!!.getJSONObject(i)
+        RunSession(
+            so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(0),
+            so.optString("macro", ""), so.optBoolean("afterPrev", false),
+        )
+    }
+
+    /**
+     * 예약을 시작 시각 순으로 정렬한다. '앞 예약이 끝나면' 예약은 자기 앞 예약에 붙어서 함께 움직인다.
+     * 맨 앞은 이어받을 예약이 없으므로 일반 예약(▶ 기준)으로 바꾼다.
+     */
+    fun sortSessions(list: List<RunSession>): MutableList<RunSession> {
+        val blocks = mutableListOf<MutableList<RunSession>>()
+        list.forEach { s ->
+            if (s.afterPrev && blocks.isNotEmpty()) blocks.last().add(s)
+            else blocks.add(mutableListOf(s.apply { afterPrev = false }))
+        }
+        return blocks.sortedBy { it[0].startSec }.flatten().toMutableList()
+    }
+
+    // ------------------------------------------------------------- 이어하기용 실행 상태
+    private const val PLAN_KEY = "run_plan"
+
+    fun savePlan(ctx: Context, p: RunPlan) {
+        try {
+            val o = JSONObject().put("auto", p.auto).put("sessions", sessionsToJson(p.sessions))
+                .put("fireAt", JSONArray().apply { p.fireAt.forEach { put(it) } })
+                .put("doneIdx", p.doneIdx).put("resumes", p.resumes)
+            prefs(ctx).edit().putString(PLAN_KEY, o.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun loadPlan(ctx: Context): RunPlan? = try {
+        prefs(ctx).getString(PLAN_KEY, null)?.let { raw ->
+            val o = JSONObject(raw)
+            val s = sessionsFromJson(o.optJSONArray("sessions"))
+            val f = o.optJSONArray("fireAt") ?: JSONArray()
+            if (f.length() != s.size) null
+            else RunPlan(o.optBoolean("auto"), s, LongArray(s.size) { f.getLong(it) }, o.optInt("doneIdx", -1), o.optInt("resumes", 0))
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    fun clearPlan(ctx: Context) {
+        try { prefs(ctx).edit().remove(PLAN_KEY).apply() } catch (_: Exception) {}
+    }
+
+    // ------------------------------------------------------------- 타이머 자동 세팅
+    private const val AUTO_KEY = "auto_timer"
+
+    fun loadAuto(ctx: Context): AutoTimer = try {
+        AutoTimer.fromJson(JSONObject(prefs(ctx).getString(AUTO_KEY, null) ?: "{}"))
+    } catch (_: Exception) {
+        AutoTimer()
+    }
+
+    fun saveAuto(ctx: Context, a: AutoTimer) {
+        prefs(ctx).edit().putString(AUTO_KEY, a.toJson().toString()).apply()
+    }
+
     // ----------------------------------------------------------------- json
     private fun fromJson(o: JSONObject): Config {
         val arr = o.optJSONArray("points") ?: JSONArray()
@@ -581,14 +709,14 @@ object Store {
                 p.optInt("startSec", 0).coerceAtLeast(0),
                 p.optInt("intervalSec", 0).coerceAtLeast(0),
                 p.optInt("durationSec", 0).coerceAtLeast(0),
-                p.optInt("groupSize", 1).coerceAtLeast(1),
-                p.optInt("groupRepeat", 1).coerceIn(1, 100_000),
+                Loops.fromJson(p),
                 p.optBoolean("ending", false),
                 p.optInt("randomPercent", 0).coerceIn(0, 100),
                 p.optInt("repeatSec", 0).coerceAtLeast(0),
                 p.optLong("tapDurationMs", 0L).coerceIn(0, 2000),
             )
         }
+        if ((0 until arr.length()).none { arr.getJSONObject(it).has("loops") }) Loops.dropIgnoredLegacy(points)
         return Config(
             points,
             o.optInt("repeat", 0),
@@ -607,11 +735,7 @@ object Store {
             o.optInt("startDelaySec", 0).coerceAtLeast(0),
             endMacro = "", // 종료 매크로 기능 제거: 저장된 값이 있어도 무시한다
             run {
-                val a = o.optJSONArray("sessions") ?: JSONArray()
-                MutableList(a.length()) { i ->
-                    val so = a.getJSONObject(i)
-                    RunSession(so.optInt("startSec", 0).coerceAtLeast(0), so.optInt("repeats", 1).coerceAtLeast(0), so.optString("macro", ""))
-                }
+                sessionsFromJson(o.optJSONArray("sessions"))
             },
             o.optInt("keepAliveSec", 0).coerceAtLeast(0),
             o.optBoolean("highlightRun", false),
@@ -627,6 +751,8 @@ object Store {
             showMemory = o.optBoolean("showMemory", false),
             tapJitter = o.optBoolean("tapJitter", true),
             highlightOffApplied = o.optBoolean("highlightOffApplied", false),
+            dimWhileWaiting = o.optBoolean("dimWhileWaiting", false),
+            autoResume = o.optBoolean("autoResume", true),
         )
     }
 
@@ -639,7 +765,9 @@ object Store {
                     .put("chance", it.chance)
                     .put("scheduled", it.scheduled).put("startSec", it.startSec)
                     .put("intervalSec", it.intervalSec).put("durationSec", it.durationSec)
-                    .put("groupSize", it.groupSize).put("groupRepeat", it.groupRepeat)
+                    .put("loops", Loops.toJson(it.loops))
+                    // 이전 버전에서 이 매크로를 받아도 바깥 구간은 돌게 한다
+                    .put("groupSize", it.loops.firstOrNull()?.size ?: 1).put("groupRepeat", it.loops.firstOrNull()?.times ?: 1)
                     .put("ending", it.ending).put("randomPercent", it.randomPercent)
                     .put("repeatSec", it.repeatSec)
                     .put("tapDurationMs", it.tapDurationMs)
@@ -657,9 +785,7 @@ object Store {
             .put("currentMacro", cfg.currentMacro)
             .put("startDelaySec", cfg.startDelaySec)
             .put("endMacro", cfg.endMacro)
-            .put("sessions", JSONArray().apply {
-                cfg.sessions.forEach { put(JSONObject().put("startSec", it.startSec).put("repeats", it.repeats).put("macro", it.macro)) }
-            })
+            .put("sessions", sessionsToJson(cfg.sessions))
             .put("keepAliveSec", cfg.keepAliveSec)
             .put("highlightRun", cfg.highlightRun)
             .put("maxSpeed", cfg.maxSpeed)
@@ -674,5 +800,7 @@ object Store {
             .put("showMemory", cfg.showMemory)
             .put("tapJitter", cfg.tapJitter)
             .put("highlightOffApplied", cfg.highlightOffApplied)
+            .put("dimWhileWaiting", cfg.dimWhileWaiting)
+            .put("autoResume", cfg.autoResume)
     }
 }

@@ -44,4 +44,12 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    // 글자 인식 라이브러리가 커서 APK 안에 압축해 넣는다
+    packaging { jniLibs.useLegacyPackaging = true }
+}
+
+dependencies {
+    // 화면의 타이머 숫자를 기기 안에서 읽는다 (인터넷 불필요, 모델 내장)
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:text-recognition-korean:16.0.1")
 }

@@ -43,5 +43,5 @@ class UpdateReceiver : BroadcastReceiver() {
     }
 
     private fun notifyEnable(ctx: Context) =
-        AutoEnable.notifyEnable(ctx, "접근성이 꺼졌습니다. 눌러서 '오토 클리커'를 켜세요")
+        AutoEnable.notifyEnable(ctx, "접근성이 꺼졌습니다. 눌러서 '몬워클리커'를 켜세요")
 }

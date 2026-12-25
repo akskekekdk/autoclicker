@@ -16,10 +16,10 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.text.InputType
+import android.graphics.Rect
 import android.text.SpannableString
 import android.text.style.RelativeSizeSpan
 import android.view.inputmethod.EditorInfo
-import android.view.ContextThemeWrapper
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
@@ -27,12 +27,9 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.app.Notification
@@ -43,7 +40,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
 import android.os.Build
-import android.widget.Toast
 import kotlin.math.abs
 import kotlin.random.Random
 
@@ -62,6 +58,7 @@ class ClickService : AccessibilityService() {
         private const val MARKER_DP = 32
         private const val NOTIF_CHANNEL = "autoclicker_run"
         private const val NOTIF_ID = 1001
+        private const val CAPTURE_NOTIF_ID = 1003
         private const val ACTION_STOP = "com.uvm.autoclicker.STOP"
         /** 터치 감지층에서 터치 위치마다 비워 두는 구멍 크기 */
         private const val HOLE_DP = 24
@@ -104,11 +101,17 @@ class ClickService : AccessibilityService() {
         /** dispatchGesture 실패가 이 시간 넘게 이어지면 연결 끊김으로 본다 */
         private const val DISPATCH_FAIL_LIMIT_MS = 3000L
         private const val HEARTBEAT_MS = 30_000L
+        /** 마지막 생존 신호가 이보다 오래됐으면(기기를 한참 꺼 둔 경우 등) 예약을 이어가지 않는다 */
+        private const val RESUME_LIMIT_MS = 30 * 60_000L
+        private const val MAX_RESUMES = 3
+        /** 타이머 화면에서 이 시간 안에 못 읽으면 실패로 본다 */
+        private const val AUTO_READ_TIMEOUT_MS = 20_000L
     }
 
     private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
 
-    private lateinit var wm: WindowManager
+    lateinit var wm: WindowManager
+        private set
     private val handler = Handler(Looper.getMainLooper())
     /** 인터넷 결과 전달용. handler 는 정지할 때 대기 작업을 모두 지우므로, 결과가 함께 사라지지 않게 따로 둔다 */
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -125,7 +128,13 @@ class ClickService : AccessibilityService() {
     private lateinit var foldBtn: TextView
     private lateinit var orientBtn: TextView
     private lateinit var handleView: TextView
+    private lateinit var mainGroup: LinearLayout
+    /** '더보기'를 눌렀을 때 옆에 펼쳐지는 버튼들 */
+    private lateinit var moreGroup: LinearLayout
+    private lateinit var moreBtn: TextView
+    /** 접었을 때 숨길 버튼들 */
     private var foldable: List<View> = emptyList()
+    private var moreOpen = false
     private var minimized = false
     private lateinit var panelParams: WindowManager.LayoutParams
     private lateinit var playBtn: TextView
@@ -135,14 +144,9 @@ class ClickService : AccessibilityService() {
 
     // 화면 터치 감지층 조각들 (addTouchCatchers 참고)
     private val catchers = mutableListOf<View>()
-    /** 순서 정하기 모드: 마커를 누른 순서대로 1,2,3… 번호를 다시 매긴다 */
-    private var resequencing = false
-    private val resequenceOrder = mutableListOf<Int>()
-    private var seqBtn: TextView? = null
     /** 눈 버튼: 마커(매크로 포인트)를 화면에서 숨길지. 앱을 켤 때마다 기본값(보임)으로 시작한다. */
     private var markersHidden = false
     private var eyeBtn: TextView? = null
-    private var macroBtn: TextView? = null
     /** 눈 버튼이 '보이기'일 때, 걸어둔 예약 세션 목록(매크로·횟수/무한·시각)을 보여주는 별도 오버레이 */
     private var scheduleView: TextView? = null
     // 패널 아래에 항상 떠 있는 메모리 표시 (진단 표시와 별개, 터치 통과)
@@ -263,6 +267,29 @@ class ClickService : AccessibilityService() {
     private var scheduleSessions: List<RunSession> = emptyList()
     /** 각 예약 세션의 절대 실행 시각(uptime). ▶을 누른 시점 + startSec */
     private var sessionFireAt: LongArray = LongArray(0)
+    /** 끝까지 마친 마지막 예약 번호 (-1 = 없음) */
+    private var sessionDone = -1
+    /** 앱이 죽었다가 이어서 실행한 횟수 */
+    private var planResumes = 0
+
+    // ---- 타이머 자동 세팅 상태
+    private enum class AutoPhase(val label: String) {
+        NONE(""), GO("이동"), READ("타이머 읽기"), BACK("복귀"), IDLE("대기"), MAIN("본 매크로")
+    }
+    private var autoPhase = AutoPhase.NONE
+    private var auto = AutoTimer()
+    /** 단계가 바뀔 때마다 증가. 앞 단계에서 걸어 둔 작업이 늦게 와도 무시한다 */
+    private var autoGen = 0
+    /** 타이머가 끝나 본 매크로를 실행할 시각 (uptime), 모르면 0 */
+    private var autoFireAt = 0L
+    private var autoTries = 0
+    /** 복귀 매크로가 끝난 뒤 할 일: true = 본 매크로 시각까지 대기, false = 처음부터 다시 */
+    private var autoBackToIdle = false
+    /** 시험 실행: 이동 → 읽기까지만 하고 결과를 보여준다 */
+    private var autoTest = false
+    private var recorder: Recorder? = null
+    private var regionPicker: RegionPicker? = null
+
     /** 실행 세대 번호. beginRun마다 증가시켜, 선점 시 옛 실행 루프를 무시한다. */
     private var runEpoch = 0
     /** dispatchBatch 호출마다 증가. 늦게 도착한 콜백/워치독이 체인을 둘로 만들지 않게 막는다 */
@@ -403,11 +430,11 @@ class ClickService : AccessibilityService() {
     private var tapRepeat = 0
     /** 시간 기반 반복 포인트가 시작된 실제 시각(uptime). 0 = 아직 시작 안 함 */
     private var pointStartAt = 0L
-    /** 이번 바퀴에 실행할 포인트 목록: (포인트번호, 실제 터치할지). 그룹·확률이 반영되어 있다. */
-    private var cycleSteps: List<Pair<Int, Boolean>> = emptyList()
-    /** cycleSteps 와 같은 길이. 각 단계가 속한 그룹 번호(0=그룹 아님, 1↑=각 묶음 고유번호).
-     *  번호가 바뀌는 지점에서 제스처 묶음을 끊어, 한 그룹이 끝난 뒤 다음 그룹이 시작되게 한다. */
-    private var cycleGroups: List<Int> = emptyList()
+    /** 이번 바퀴에 실행할 순서 (반복 구간이 반영되어 있다) */
+    private var order = RunOrder.EMPTY
+    /** 확률을 이미 정한 단계와 그 결과. 한 단계(연속 횟수 전체)는 한 번만 정한다. */
+    private var rolledIndex = -1
+    private var rolledTap = true
     /** 종결 포인트 번호들 */
     private var endingIdx: List<Int> = emptyList()
     /** 지금 종결 패스(전체 반복 뒤 종결 포인트 실행)를 하는 중인가 */
@@ -446,6 +473,7 @@ class ClickService : AccessibilityService() {
         try {
             val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Throwable) { "?" }
             if (Store.wasRunning(this)) {
+                resumePlan = Store.loadPlan(this)?.takeIf { System.currentTimeMillis() - Store.lastAlive(this) in 0..RESUME_LIMIT_MS }
                 val la = Store.lastAlive(this)
                 val laTxt = if (la > 0) java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(la)) else "알 수 없음"
                 Store.appendRunLog(this, "⚠ 이전 실행이 정상 정지 없이 끊김(앱 강제종료·메모리 부족·재부팅·시스템 정리 의심). 마지막 생존 신호: $laTxt")
@@ -471,6 +499,7 @@ class ClickService : AccessibilityService() {
             // 볼륨 값이 바뀌면(원격 앱의 소프트웨어 볼륨 포함) 정지 — 하드웨어 볼륨 키가 안 잡힐 때 대비
             registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
             showPanel()
+            offerResume()
             refreshLicense() // 승인 목록을 조용히 갱신 (승인/차단 반영)
         } catch (e: Throwable) {
             try {
@@ -481,6 +510,46 @@ class ClickService : AccessibilityService() {
             } catch (_: Throwable) {}
         }
     }
+
+    private var resumePlan: RunPlan? = null
+
+    /** 실행 중 앱이 죽었다가 다시 연결됐으면, 잠시 뒤 남은 예약을 이어서 실행한다. */
+    private fun offerResume() {
+        val plan = resumePlan ?: return
+        resumePlan = null
+        if (!config.autoResume || !License.isApproved(this)) { Store.clearPlan(this); return }
+        if (plan.resumes >= MAX_RESUMES) {
+            runLog("↩ 이어서 실행하면 계속 꺼져서 더 이상 이어가지 않음 (${plan.resumes}번 시도)")
+            Store.clearPlan(this)
+            return
+        }
+        Toast.makeText(this, "앱이 꺼졌다 켜졌습니다. 5초 뒤 남은 예약을 이어서 실행합니다 (■ 로 정지)", Toast.LENGTH_LONG).show()
+        uiHandler.postDelayed({
+            if (running || panel == null || recorder != null) return@postDelayed
+            val next = RunPlan(plan.auto, plan.sessions, plan.fireAt, plan.doneIdx, plan.resumes + 1)
+            runLog("↩ 남은 예약 이어서 실행 (${next.resumes}번째)")
+            if (plan.auto) startAuto(test = false, resumes = next.resumes) else start(next)
+        }, 5000)
+    }
+
+    /** 지금 예약 진행 상황을 저장한다 (앱이 죽었을 때 이어하기용). */
+    private fun persistPlan() {
+        if (autoTest) return
+        val up = SystemClock.uptimeMillis()
+        val wall = System.currentTimeMillis()
+        val fire = LongArray(sessionFireAt.size) { if (sessionFireAt[it] == Long.MAX_VALUE) 0L else wall + (sessionFireAt[it] - up) }
+        Store.savePlan(this, RunPlan(autoPhase != AutoPhase.NONE, scheduleSessions, fire, sessionDone, planResumes))
+    }
+
+    /** 안드로이드 10: 화면 캡처 전에 포그라운드 서비스로 올린다. */
+    fun startCaptureForeground() {
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(CAPTURE_NOTIF_ID, buildRunNotification("몬워클리커", "타이머 읽기용 화면 캡처 허용됨"), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        }
+    }
+
+    /** 정지해도 지워지지 않는 지연 작업 */
+    fun postUi(delay: Long, f: () -> Unit) { uiHandler.postDelayed({ f() }, delay) }
 
     /** 승인 목록을 백그라운드로 확인해 캐시를 갱신한다. */
     private fun refreshLicense(onDone: ((Boolean?) -> Unit)? = null) {
@@ -564,6 +633,8 @@ class ClickService : AccessibilityService() {
         try { unregisterReceiver(volumeReceiver) } catch (_: Exception) {}
         hideRunNotification()
         try { if (::wm.isInitialized) hidePanel() } catch (_: Exception) {}
+        ScreenReader.release()
+        ScreenReader.closeRecognizers()
         instance = null
         super.onDestroy()
     }
@@ -579,6 +650,8 @@ class ClickService : AccessibilityService() {
 
     fun hidePanel() {
         stop()
+        recorder?.close(null)
+        regionPicker?.close(null)
         removeMarkers()
         scheduleView?.let { v -> try { wm.removeView(v) } catch (_: Exception) {} }
         scheduleView = null
@@ -642,9 +715,9 @@ class ClickService : AccessibilityService() {
     }
 
     // ------------------------------------------------------------- overlays
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun overlayParams(x: Int, y: Int) = WindowManager.LayoutParams(
+    fun overlayParams(x: Int, y: Int) = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -660,7 +733,7 @@ class ClickService : AccessibilityService() {
 
     /** touchView를 끌면 window(오버레이 창)가 이동, 짧게 누르면 onTap. */
     @SuppressLint("ClickableViewAccessibility")
-    private fun makeDraggable(
+    fun makeDraggable(
         touchView: View,
         window: View,
         params: WindowManager.LayoutParams,
@@ -699,43 +772,58 @@ class ClickService : AccessibilityService() {
     }
 
     /** 아이콘 아래에 작은 글씨로 기능 이름을 붙인 패널 버튼. */
-    private fun panelButton(icon: String, label: String, onClick: () -> Unit) = TextView(this).apply {
-        text = buttonText(icon, label)
-        textSize = 18f
+    private fun panelButton(icon: Int, label: String, onClick: () -> Unit) = TextView(this).apply {
+        textSize = 9.5f
         gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
-        setLineSpacing(0f, 0.9f)
-        layoutParams = LinearLayout.LayoutParams(dp(46), dp(44))
+        includeFontPadding = false
+        maxLines = 1
+        setTextColor(Color.parseColor("#DCE3F5"))
+        val r = dp(12).toFloat()
+        background = Ui.ripple(null, r, 0x33FFFFFF)
+        setPadding(0, dp(5), 0, dp(4))
+        setBtn(this, icon, label)
         setOnClickListener { onClick() }
     }
 
-    private fun buttonText(icon: String, label: String) = SpannableString("$icon\n$label").apply {
-        setSpan(RelativeSizeSpan(0.5f), icon.length + 1, length, 0)
+    private fun setBtn(v: TextView, icon: Int, label: String) {
+        val d = getDrawable(icon)?.mutate()
+        d?.setTint(Color.WHITE)
+        val size = dp(20)
+        d?.setBounds(0, 0, size, size)
+        v.setCompoundDrawables(null, d, null, null)
+        v.compoundDrawablePadding = dp(2)
+        v.text = label
+        v.contentDescription = label
+    }
+
+    private fun playBackground(stop: Boolean) = dp(13).toFloat().let { r ->
+        Ui.ripple(Ui.round(if (stop) Ui.RED else Ui.ACCENT, r), r, 0x44FFFFFF)
     }
 
     private fun buildPanel() {
-        val bg = GradientDrawable().apply {
-            setColor(Color.parseColor("#DD222222"))
-            cornerRadius = dp(12).toFloat()
-        }
         expandedView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = bg
-            setPadding(dp(1), dp(2), dp(1), dp(2))
+            background = Ui.round(Ui.PANEL, dp(18).toFloat(), 0x26FFFFFF, dp(1))
+            setPadding(dp(4), dp(3), dp(4), dp(5))
         }
+        mainGroup = LinearLayout(this)
+        moreGroup = LinearLayout(this).apply { visibility = View.GONE }
+        moreOpen = false
 
+        // 끌어서 옮기는 손잡이 (짧은 막대)
         val handle = TextView(this).apply {
             text = "⠿"
-            textSize = 18f
+            textSize = 13f
             gravity = Gravity.CENTER
-            setTextColor(Color.LTGRAY)
+            setTextColor(Ui.PANEL_SUB)
         }
         handleView = handle
-        playBtn = panelButton("▶", "시작") { toggle() }
+        playBtn = panelButton(R.drawable.ic_play, "시작") { toggle() }
+        playBtn.background = playBackground(false)
+        playBtn.setTextColor(Color.WHITE)
         // 연타 중 정지 버튼이 더 잘 먹히도록, 실행 중에는 누르는 순간(ACTION_DOWN) 바로 멈춘다
         playBtn.setOnTouchListener { _, e ->
             if (running && e.actionMasked == MotionEvent.ACTION_DOWN) {
+                lastStopReason = "패널의 정지 버튼"
                 stop()
                 true
             } else {
@@ -743,65 +831,59 @@ class ClickService : AccessibilityService() {
             }
         }
         infoText = TextView(this).apply {
-            textSize = 10f
+            textSize = 9.5f
             gravity = Gravity.CENTER
-            setTextColor(Color.LTGRAY)
+            setTextColor(Ui.PANEL_SUB)
         }
         // 예약 세션 목록 표시 — 패널과 별개의 오버레이 창으로 띄워 패널 크기에 영향 주지 않는다.
         val schedView = TextView(this).apply {
             textSize = 10f
             gravity = Gravity.START
-            setTextColor(Color.parseColor("#FFD54F"))
-            setLineSpacing(0f, 1f)
-            maxWidth = dp(190)
-            setPadding(dp(8), dp(6), dp(8), dp(7))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E6222222"))
-                cornerRadius = dp(10).toFloat()
-            }
+            setTextColor(Color.parseColor("#DCE3F5"))
+            setLineSpacing(0f, 1.15f)
+            maxWidth = dp(200)
+            setPadding(dp(11), dp(8), dp(11), dp(9))
+            background = Ui.round(Ui.PANEL, dp(14).toFloat(), 0x26FFFFFF, dp(1))
             visibility = View.GONE
         }
         scheduleView = schedView
-        orientBtn = panelButton("⇄", "가로") { togglePanelOrientation() }
+        orientBtn = panelButton(R.drawable.ic_rotate, "가로로") { togglePanelOrientation() }
+        foldBtn = panelButton(R.drawable.ic_up, "접기") { setMinimized(!minimized) }
+        val eye = panelButton(R.drawable.ic_eye, "숨기기") { toggleMarkersHidden() }
+        eyeBtn = eye
+        // 숨긴 채 패널을 닫았다 다시 열어도 버튼 글자가 실제 상태와 맞게 한다
+        if (markersHidden) setBtn(eye, R.drawable.ic_eye_off, "보이기")
+        // 실행 중에도 쓸 수 있게: 실행 중에는 누르는 순간 바로 토글하고 이벤트를 소비해
+        // '화면 터치 정지'로 새지 않게 한다 (정지 버튼과 같은 방식).
+        eye.setOnTouchListener { _, e ->
+            if (running && e.actionMasked == MotionEvent.ACTION_DOWN) {
+                toggleMarkersHidden()
+                true
+            } else {
+                false
+            }
+        }
+        val macro = panelButton(R.drawable.ic_folder, "매크로") { showMacroDialog() }
+        val add = panelButton(R.drawable.ic_add, "추가") { addPoint() }
+        val sched = panelButton(R.drawable.ic_clock, "예약") { showScheduleDialog() }
+        moreBtn = panelButton(R.drawable.ic_more, "더보기") { setMoreOpen(!moreOpen) }
+        // 접어도 손잡이·시작·숨기기·매크로·펼치기는 남는다
+        foldable = listOf(add, sched, moreBtn, infoText)
 
-        foldBtn = panelButton("▲", "접기") { setMinimized(!minimized) }
-        // 접었을 때 숨길 버튼들 (핸들과 접기/펼치기 버튼은 항상 보임)
-        foldable = listOf(
-            playBtn,
-            panelButton("＋", "추가") { addPoint() },
-            panelButton("－", "삭제") { removeLastPoint() }.apply {
-                setOnLongClickListener { undoDelete(); true }
-            },
-            panelButton("👁", "숨기기") { toggleMarkersHidden() }.also { btn ->
-                eyeBtn = btn
-                // 숨긴 채 패널을 닫았다 다시 열어도 버튼 글자가 실제 상태와 맞게 한다
-                if (markersHidden) btn.text = buttonText("🙈", "보이기")
-                // 실행 중에도 쓸 수 있게: 실행 중에는 누르는 순간 바로 토글하고 이벤트를 소비해
-                // '화면 터치 정지'로 새지 않게 한다 (정지 버튼과 같은 방식).
-                btn.setOnTouchListener { _, e ->
-                    if (running && e.actionMasked == MotionEvent.ACTION_DOWN) {
-                        toggleMarkersHidden()
-                        true
-                    } else {
-                        false
-                    }
-                }
-            },
-            panelButton("🔁", "반복") { showRepeatDialog() },
-            panelButton("⏰", "예약") { showScheduleDialog() },
-            panelButton("💾", "매크로") { showMacroDialog() }.also { macroBtn = it },
-            panelButton("⚙", "설정") { openSettings() },
+        listOf(handle, playBtn, eye, macro, add, sched, moreBtn, foldBtn, infoText).forEach { mainGroup.addView(it) }
+        listOf(
+            panelButton(R.drawable.ic_remove, "삭제") { removeLastPoint() },
+            panelButton(R.drawable.ic_undo, "되돌리기") { undoDelete() },
+            panelButton(R.drawable.ic_repeat, "반복") { showRepeatDialog() },
+            panelButton(R.drawable.ic_record, "녹화") { startRecording() },
+            panelButton(R.drawable.ic_tune, "설정") { openSettings() },
             orientBtn,
-            panelButton("✕", "닫기") { hidePanel() },
-            infoText,
-        )
+            panelButton(R.drawable.ic_close, "닫기") { hidePanel() },
+        ).forEach { moreGroup.addView(it) }
+        expandedView.addView(mainGroup)
+        expandedView.addView(moreGroup)
 
-        expandedView.addView(handle)
-        foldable.dropLast(1).forEach { expandedView.addView(it) }
-        expandedView.addView(foldBtn)
-        expandedView.addView(infoText)
-
-        panelParams = overlayParams(0, resources.displayMetrics.heightPixels / 4)
+        panelParams = overlayParams(dp(4), resources.displayMetrics.heightPixels / 5)
         // 패널을 끌면 예약 목록 오버레이도 같이 따라오게 한다
         lastOrientation = resources.configuration.orientation
         makeDraggable(handle, expandedView, panelParams, onDragEnd = { refreshTouchCatchers() }, onMove = { positionScheduleView(); positionMemView() })
@@ -821,6 +903,32 @@ class ClickService : AccessibilityService() {
         showMemView()
     }
 
+    private fun setMoreOpen(open: Boolean) {
+        moreOpen = open
+        moreGroup.visibility = if (open) View.VISIBLE else View.GONE
+        moreBtn.background = if (open) Ui.ripple(Ui.round(0x26FFFFFF, dp(12).toFloat()), dp(12).toFloat(), 0x33FFFFFF)
+        else Ui.ripple(null, dp(12).toFloat(), 0x33FFFFFF)
+        keepPanelOnScreen()
+    }
+
+    /** 패널 크기가 바뀐 뒤 화면 밖으로 나가지 않게 하고, 붙어 다니는 표시들도 맞춘다. */
+    private fun keepPanelOnScreen() {
+        expandedView.post {
+            if (panel == null) return@post
+            val dm = resources.displayMetrics
+            val x = panelParams.x.coerceIn(0, (dm.widthPixels - expandedView.width).coerceAtLeast(0))
+            val y = panelParams.y.coerceIn(0, (dm.heightPixels - expandedView.height).coerceAtLeast(0))
+            if (x != panelParams.x || y != panelParams.y) {
+                panelParams.x = x
+                panelParams.y = y
+                wm.updateViewLayout(expandedView, panelParams)
+            }
+            positionScheduleView()
+            positionMemView()
+            refreshTouchCatchers()
+        }
+    }
+
     private fun togglePanelOrientation() {
         config.panelHorizontal = !config.panelHorizontal
         // 예약 세션 실행 중에는 config 가 세션 매크로로 바뀌어 있다. 그대로 저장하면 본 매크로와 예약이 지워진다.
@@ -828,72 +936,106 @@ class ClickService : AccessibilityService() {
         own.panelHorizontal = config.panelHorizontal
         Store.save(this, own)
         applyPanelOrientation()
-        // 방향을 바꾼 뒤 패널이 화면 밖으로 나가지 않도록 위치를 보정
-        expandedView.post {
-            val dm = resources.displayMetrics
-            panelParams.x = panelParams.x.coerceIn(0, (dm.widthPixels - expandedView.width).coerceAtLeast(0))
-            panelParams.y = panelParams.y.coerceIn(0, (dm.heightPixels - expandedView.height).coerceAtLeast(0))
-            if (panel != null) wm.updateViewLayout(expandedView, panelParams)
-            positionScheduleView()
-            refreshTouchCatchers()
-        }
+        keepPanelOnScreen()
     }
 
-    /** 패널을 세로(기본) 또는 가로로 배치한다. 가로일 때는 휴대폰 폭에 맞도록 버튼을 조금 좁힌다. */
+    /** 패널을 세로(기본) 또는 가로로 배치한다. 더보기 버튼들은 그 옆에 한 줄 더 붙는다. */
     private fun applyPanelOrientation() {
         val horizontal = config.panelHorizontal
-        val btnW = dp(if (horizontal) 38 else 46)
-        val btnH = dp(44)
-        expandedView.orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        expandedView.gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
-        if (horizontal) {
-            expandedView.setPadding(dp(2), dp(1), dp(2), dp(1))
-        } else {
-            expandedView.setPadding(dp(1), dp(2), dp(1), dp(2))
-        }
-        for (i in 0 until expandedView.childCount) {
-            val child = expandedView.getChildAt(i)
-            child.layoutParams = when (child) {
-                handleView -> if (horizontal) LinearLayout.LayoutParams(dp(20), btnH)
-                else LinearLayout.LayoutParams(btnW, dp(22))
-                infoText -> if (horizontal) LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, btnH)
-                else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT)
-                else -> LinearLayout.LayoutParams(btnW, btnH)
+        // 안드로이드는 내용 크기 창을 먼저 폭 320dp로 재므로, 가로 배치는 그 안에 다 들어가야 글자가 안 깨진다
+        val btnW = dp(if (horizontal) 36 else 46)
+        val btnH = dp(42)
+        val inner = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        expandedView.orientation = if (horizontal) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        for (group in listOf(mainGroup, moreGroup)) {
+            group.orientation = inner
+            group.gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i)
+                child.layoutParams = when (child) {
+                    handleView -> if (horizontal) LinearLayout.LayoutParams(dp(16), btnH) else LinearLayout.LayoutParams(btnW, dp(18))
+                    infoText -> if (horizontal) LinearLayout.LayoutParams(dp(36), btnH)
+                    else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) }
+                    else -> LinearLayout.LayoutParams(btnW, btnH).apply { if (child !== playBtn) { if (horizontal) leftMargin = dp(1) else topMargin = dp(1) } }
+                }
             }
         }
-        infoText.minWidth = if (horizontal) dp(36) else 0
-        orientBtn.text = if (horizontal) buttonText("⇅", "세로") else buttonText("⇄", "가로")
+        // 세로일 때 더보기 줄은 손잡이 높이만큼 내려 버튼끼리 줄을 맞춘다
+        moreGroup.setPadding(if (horizontal) dp(16) else dp(3), if (horizontal) dp(3) else dp(18), 0, 0)
+        setBtn(orientBtn, R.drawable.ic_rotate, if (horizontal) "세로로" else "가로로")
     }
 
     /** 패널을 접거나 펼친다. 같은 버튼을 다시 누르면 반대로 동작. 마커 표시는 접기와 무관하게 눈 버튼 상태를 따른다. */
     private fun setMinimized(value: Boolean) {
         minimized = value
         foldable.forEach { it.visibility = if (value) View.GONE else View.VISIBLE }
-        // 접어도 시작/정지, 숨기기/보이기, 매크로 버튼은 그대로 보이게 둔다 (접은 채로도 시작·정지·숨기기 가능).
-        if (value) {
-            playBtn.visibility = View.VISIBLE
-            eyeBtn?.visibility = View.VISIBLE
-            macroBtn?.visibility = View.VISIBLE // 접어도 매크로 선택(불러오기)은 바로 할 수 있게
-        }
-        foldBtn.text = if (value) buttonText("▼", "펼치기") else buttonText("▲", "접기")
+        if (value) setMoreOpen(false)
+        setBtn(foldBtn, if (value) R.drawable.ic_down else R.drawable.ic_up, if (value) "펼치기" else "접기")
         applyMarkerVisibility()
-        refreshTouchCatchers()
+        keepPanelOnScreen()
+    }
+
+    /** 화면을 직접 누르는 대로 포인트를 만든다. */
+    private fun startRecording() {
+        if (running || recorder != null) return
+        panel?.visibility = View.GONE
+        markers.forEach { it.view.visibility = View.GONE }
+        scheduleView?.visibility = View.GONE
+        Toast.makeText(this, "평소처럼 화면을 누르세요. 한 번 누르고 게임이 반응한 뒤 다음을 누르면 정확합니다", Toast.LENGTH_LONG).show()
+        recorder = Recorder(this) { points ->
+            recorder = null
+            panel?.visibility = View.VISIBLE
+            applyMarkerVisibility()
+            if (!points.isNullOrEmpty()) askRecorded(points)
+        }.also { it.start() }
+    }
+
+    private fun askRecorded(points: List<ClickPoint>) {
+        fun finish(replace: Boolean) {
+            if (replace) {
+                config.points.clear()
+                config.currentMacro = ""
+                config.repeat = 1
+                deletedStack.clear()
+            }
+            Store.trimLoops(config.points)
+            config.points.addAll(points)
+            saveConfig()
+            rebuildMarkers()
+            Toast.makeText(this, if (replace) "${points.size}개로 새로 만들었습니다 (1회 반복). 매크로에서 저장하세요" else "${points.size}개를 뒤에 추가했습니다", Toast.LENGTH_LONG).show()
+        }
+        if (config.points.isEmpty()) { finish(true); return }
+        overlayDialog(
+            AlertDialog.Builder(dialogTheme)
+                .setTitle("녹화한 동작 ${points.size}개")
+                .setMessage("지금 화면의 포인트 ${config.points.size}개를 어떻게 할까요?\n(저장해 둔 매크로는 바뀌지 않습니다)")
+                .setPositiveButton("새로 바꾸기") { _, _ -> finish(true) }
+                .setNeutralButton("뒤에 추가") { _, _ -> finish(false) }
+                .setNegativeButton("버리기", null)
+        ).show()
     }
 
     /** 눈 버튼: 마커(매크로 포인트)를 보이기/숨기기 토글. 실행 중에도 쓸 수 있다. */
     private fun toggleMarkersHidden() {
         markersHidden = !markersHidden
-        eyeBtn?.text = if (markersHidden) buttonText("🙈", "보이기") else buttonText("👁", "숨기기")
+        eyeBtn?.let { if (markersHidden) setBtn(it, R.drawable.ic_eye_off, "보이기") else setBtn(it, R.drawable.ic_eye, "숨기기") }
         applyMarkerVisibility()
+    }
+
+    /** 설정 화면을 보는 동안에는 원과 예약 안내가 글과 버튼을 가리지 않게 숨긴다 (실행 중에는 그대로) */
+    private val settingsOnTop get() = !running && SettingsActivity.instance != null
+
+    fun onSettingsVisibility() {
+        if (panel != null && recorder == null && regionPicker == null) applyMarkerVisibility()
     }
 
     private fun applyMarkerVisibility() {
         // 마커 표시는 접기와 무관하게 눈 버튼(보이기/숨기기) 상태만 따른다.
         // (접어도 접기 전과 같은 상태가 유지된다.)
-        val visible = !markersHidden
+        val visible = !markersHidden && !settingsOnTop
         markers.forEach { it.view.visibility = if (visible) View.VISIBLE else View.GONE }
         // 미리보기는 정지 상태에서 패널이 펼쳐져 있고, 숨기지 않았을 때만 보인다
-        val pv = !running && !minimized && !markersHidden
+        val pv = !running && !minimized && visible
         previewMarkers.forEach { it.visibility = if (pv) View.VISIBLE else View.GONE }
         updateScheduleView()
     }
@@ -903,11 +1045,30 @@ class ClickService : AccessibilityService() {
         val v = scheduleView ?: return
         // 실행 중에는 config가 세션 매크로로 바뀌어 config.sessions가 비므로, 시작 때 고정한 목록을 쓴다.
         val sessions = if (running && scheduleSessions.isNotEmpty()) scheduleSessions else config.sessions
+        if (settingsOnTop) { v.visibility = View.GONE; return }
+        if (recorder != null) { v.visibility = View.GONE; return }
+        val autoOn = if (running) autoPhase != AutoPhase.NONE else !markersHidden && Store.loadAuto(this).enabled
+        if (!markersHidden && autoOn) {
+            val a = if (running) auto else Store.loadAuto(this)
+            fun line(p: AutoPhase, name: String) = (if (running && autoPhase == p) "▸ " else "   ") + p.label + (if (name.isEmpty()) "" else ": $name")
+            v.text = listOfNotNull(
+                "타이머 자동",
+                if (a.goMacro.isEmpty()) null else line(AutoPhase.GO, a.goMacro),
+                line(AutoPhase.READ, ""),
+                if (a.backMacro.isEmpty()) null else line(AutoPhase.BACK, a.backMacro),
+                line(AutoPhase.IDLE, a.idleMacro),
+                line(AutoPhase.MAIN, a.mainMacro),
+                if (running && autoFireAt > 0L) "본 매크로까지 " + Ui.hms((autoFireAt - SystemClock.uptimeMillis() + 999) / 1000) else null,
+            ).joinToString("\n")
+            v.visibility = View.VISIBLE
+            positionScheduleView()
+            return
+        }
         if (markersHidden || sessions.isEmpty()) {
             v.visibility = View.GONE
             return
         }
-        val sb = StringBuilder("⏰ 예약 세션")
+        val sb = StringBuilder("예약")
         val now = SystemClock.uptimeMillis()
         sessions.forEachIndexed { i, s ->
             val name = s.macro.ifEmpty { "현재" }
@@ -917,9 +1078,12 @@ class ClickService : AccessibilityService() {
                 val rem = sessionFireAt[i] - now
                 when {
                     i == sessionIdx && startAt == 0L -> "실행 중"
+                    sessionFireAt[i] == Long.MAX_VALUE -> if (i > sessionIdx) "앞 예약 뒤" else "건너뜀"
                     rem > 0 -> "${formatSec(((rem + 999) / 1000).toInt())} 뒤"
                     else -> "완료"
                 }
+            } else if (s.afterPrev) {
+                if (s.startSec == 0) "끝나면 바로" else "끝나고 ${formatSec(s.startSec)}"
             } else {
                 val h = s.startSec / 3600
                 val m = s.startSec / 60 % 60
@@ -948,9 +1112,15 @@ class ClickService : AccessibilityService() {
         val pw = panel?.width?.takeIf { it > 0 } ?: dp(60)
         val gap = dp(6)
         var x = panelParams.x + pw + gap
+        var y = panelParams.y
         if (x + sw > dm.widthPixels) x = panelParams.x - sw - gap // 오른쪽이 넘치면 왼쪽
+        if (x < 0) { // 양옆 모두 자리가 없으면 패널 버튼을 가리지 않게 아래(없으면 위)에 둔다
+            x = panelParams.x
+            val below = panelParams.y + (panel?.height ?: 0) + gap + (memView?.let { it.height + gap } ?: 0)
+            y = if (below + sh <= dm.heightPixels) below else panelParams.y - sh - gap
+        }
         val nx = x.coerceIn(0, (dm.widthPixels - sw).coerceAtLeast(0))
-        val ny = panelParams.y.coerceIn(0, (dm.heightPixels - sh).coerceAtLeast(0))
+        val ny = y.coerceIn(0, (dm.heightPixels - sh).coerceAtLeast(0))
         if (nx == p.x && ny == p.y) return // 위치가 그대로면 매초 창을 다시 배치하지 않는다
         p.x = nx
         p.y = ny
@@ -962,13 +1132,13 @@ class ClickService : AccessibilityService() {
         shape = GradientDrawable.OVAL
         setColor(
             when {
-                active -> Color.parseColor("#AA00C853")
-                ending || endPhase -> Color.parseColor("#CC000000") // 종결 동작/종료 매크로는 검정
-                scheduled -> Color.parseColor("#882962FF")
-                else -> Color.parseColor("#88E53935")
+                active -> Color.parseColor("#CC12A97C")
+                ending || endPhase -> Color.parseColor("#CC131A2B") // 종결 동작/종료 매크로는 검정
+                scheduled -> Color.parseColor("#AA4F6BFF")
+                else -> Color.parseColor("#AAF04452")
             }
         )
-        setStroke(dp(2), Color.WHITE)
+        setStroke(dp(1) + 1, 0xE6FFFFFF.toInt())
     }
 
     private fun isScheduled(i: Int) = config.points.getOrNull(i)?.scheduled == true
@@ -982,18 +1152,6 @@ class ClickService : AccessibilityService() {
     /** 마커에 표시할 번호 문자열. 그룹이면 머리 번호 기준 H-1, H-2 … 로 묶는다. */
     private fun markerLabels(): List<String> {
         val labels = MutableList(config.points.size) { (it + 1).toString() }
-        var i = 0
-        while (i < config.points.size) {
-            val size = config.points[i].groupSize.coerceAtLeast(1)
-            if (size > 1) {
-                val head = i + 1
-                val end = minOf(i + size, config.points.size)
-                for (k in i until end) labels[k] = "$head-${k - i + 1}"
-                i = end
-            } else {
-                i++
-            }
-        }
         var ec = 0
         config.points.forEachIndexed { i, p -> if (p.ending) { ec++; labels[i] = "종$ec" } }
         return labels
@@ -1001,13 +1159,10 @@ class ClickService : AccessibilityService() {
 
     private fun markerText(label: String, point: ClickPoint): SpannableString {
         val n = label.length + 1
-        if (point.groupSize > 1 || point.groupRepeat > 1) {
-            val g = if (point.groupSize > 1) "⊏${point.groupSize}" else "↻"
-            val rep = if (point.groupRepeat > 1) "×${point.groupRepeat}" else ""
-            val ch = if (point.chance < 100) " ${point.chance}%" else ""
-            return SpannableString("$label\n$g$rep$ch").apply {
-                setSpan(RelativeSizeSpan(0.5f), n, length, 0)
-            }
+        if (point.loops.isNotEmpty()) {
+            // 이 포인트에서 시작하는 반복 구간: "↻3개×10" (겹치면 바깥 것부터)
+            val g = point.loops.take(2).joinToString("\n") { "↻${if (it.size > 1) "${it.size}개" else ""}×${it.times}" }
+            return SpannableString("$label\n$g").apply { setSpan(RelativeSizeSpan(0.5f), n, length, 0) }
         }
         if (point.scheduled) {
             val repeat = if (point.intervalSec > 0) "↻" else ""
@@ -1044,322 +1199,252 @@ class ClickService : AccessibilityService() {
         val marker = Marker(view, params)
         makeDraggable(
             view, view, params,
-            onTap = { if (resequencing) tapResequence(index) else editPoint(index) },
+            onTap = { editPoint(index) },
             onDragEnd = { savePositions() },
         )
         wm.addView(view, params)
         return marker
     }
 
-    /** 순서 정하기 모드 켜기/끄기. 켜면 마커를 누른 순서대로 번호가 다시 매겨진다. */
-    private fun toggleResequence() {
-        if (running) {
-            Toast.makeText(this, "실행 중에는 순서를 바꿀 수 없습니다", Toast.LENGTH_SHORT).show()
-            return
+    /** 시/분/초 입력 줄과, 그 값을 초로 읽는 함수(잘못된 값이면 null). */
+    private fun hmsRow(c: Context, totalSec: Int): Pair<LinearLayout, () -> Int?> {
+        val fields = listOf(totalSec / 3600 to "시간", totalSec / 60 % 60 to "분", totalSec % 60 to "초")
+            .map { (v, unit) -> Ui.numberField(c, v) to unit }
+        val read = {
+            val v = fields.map { it.first.text.toString().ifBlank { "0" }.toIntOrNull() }
+            if (v.any { it == null || it < 0 }) null else Store.hmsToSec(v[0]!!, v[1]!!, v[2]!!)
         }
-        if (config.points.size < 2) {
-            Toast.makeText(this, "포인트가 2개 이상일 때 사용하세요", Toast.LENGTH_SHORT).show()
-            return
+        fun show(sec: Int) = listOf(sec / 3600, sec / 60 % 60, sec % 60).forEachIndexed { i, v -> fields[i].first.setText(v.toString()) }
+        fun add(sec: Int): () -> Unit = { show(Store.hmsToSec(0, 0, read() ?: 0).let { (it.toLong() + sec).coerceAtMost(366L * 24 * 3600).toInt() }) }
+        val row = Ui.column(c).apply {
+            addView(Ui.row(c).apply {
+                fields.forEach { (e, unit) ->
+                    addView(e, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(Ui.text(c, unit, 13f, Ui.SUB).apply { setPadding(dp(4), 0, dp(8), 0) })
+                }
+            })
+            addView(Ui.quickRow(c, listOf("+10초" to add(10), "+1분" to add(60), "+10분" to add(600), "+1시간" to add(3600), "0으로" to { show(0) })), Ui.wide(dp(6)))
         }
-        resequencing = !resequencing
-        if (resequencing) {
-            resequenceOrder.clear()
-            seqBtn?.text = buttonText("✔", "순서완료")
-            Toast.makeText(this, "원하는 순서대로 마커를 누르세요. 다 누르면 '순서완료'를 누르세요.", Toast.LENGTH_LONG).show()
-        } else {
-            applyResequence()
-            seqBtn?.text = buttonText("🔢", "순서")
+        return row to read
+    }
+
+    /**
+     * 입력 창을 띄운다. '저장'을 눌렀을 때 onSave 가 오류 문구를 돌려주면 창을 닫지 않고 알려준다
+     * (잘못된 값 하나 때문에 입력한 내용이 모두 사라지지 않게).
+     */
+    private fun showForm(title: String, content: View, save: String = "저장", neutral: Pair<String, (AlertDialog) -> Unit>? = null, onSave: () -> String?): AlertDialog {
+        val c = dialogTheme
+        // 입력칸 바깥을 누르면 키보드를 닫아 '저장' 버튼이 보이게 한다
+        content.isFocusableInTouchMode = true
+        content.setOnClickListener {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.hideSoftInputFromWindow(content.windowToken, 0)
+            content.requestFocus()
+        }
+        content.setPadding(dp(22), dp(6), dp(22), dp(10))
+        val dialog = overlayDialog(
+            AlertDialog.Builder(c)
+                .setTitle(title)
+                .setView(ScrollView(c).apply { addView(content) })
+                .setPositiveButton(save, null)
+                .setNegativeButton("취소", null)
+                .apply { if (neutral != null) setNeutralButton(neutral.first, null) }
+        )
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val error = if (running) "실행 중에는 바꿀 수 없습니다" else onSave()
+            if (error == null) dialog.dismiss() else Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+        }
+        if (neutral != null) dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener { neutral.second(dialog) }
+        return dialog
+    }
+
+    /** 누르면 목록에서 고르는 칸 */
+    private fun pickerButton(c: Context, items: () -> List<Pair<String, String>>, initial: String, title: String, onPick: (String) -> Unit): TextView {
+        fun nameOf(v: String) = items().firstOrNull { it.first == v }?.second ?: "$v (없음)"
+        return Ui.text(c, nameOf(initial) + "  ▾", 14f).apply {
+            background = Ui.ripple(Ui.round(Ui.FIELD, dp(10).toFloat()), dp(10).toFloat())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minHeight = dp(42)
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                val list = items()
+                overlayDialog(
+                    AlertDialog.Builder(c).setTitle(title)
+                        .setItems(list.map { it.second }.toTypedArray()) { _, i -> text = list[i].second + "  ▾"; onPick(list[i].first) }
+                ).show()
+            }
         }
     }
 
-    /** 순서 정하기 모드에서 마커를 눌렀을 때: 그 포인트에 다음 순번을 매긴다. */
-    private fun tapResequence(index: Int) {
-        if (index !in config.points.indices || index in resequenceOrder) return
-        resequenceOrder.add(index)
-        val n = resequenceOrder.size
-        markers.getOrNull(index)?.view?.apply {
-            text = n.toString()
-            textSize = 22f
-            background = markerBackground(true)
-        }
-        // 모두 다 누르면 자동으로 적용
-        if (resequenceOrder.size >= config.points.size) {
-            resequencing = false
-            applyResequence()
-            seqBtn?.text = buttonText("🔢", "순서")
-        }
-    }
-
-    /** 누른 순서대로 포인트 목록을 재배열한다. 누르지 않은 포인트는 원래 순서대로 뒤에 붙인다. */
-    private fun applyResequence() {
-        val tapped = resequenceOrder.filter { it in config.points.indices }.distinct()
-        if (tapped.isEmpty()) { rebuildMarkers(); return }
-        val newList = mutableListOf<ClickPoint>()
-        tapped.forEach { newList.add(config.points[it]) }
-        config.points.indices.forEach { if (it !in tapped) newList.add(config.points[it]) }
-        config.points.clear()
-        config.points.addAll(newList)
-        resequenceOrder.clear()
-        saveConfig()
-        rebuildMarkers()
-        Toast.makeText(this, "순서를 바꿨습니다", Toast.LENGTH_SHORT).show()
-    }
-
-    /** 마커를 탭하면 그 포인트의 대기 시간과 터치 횟수를 바로 입력하는 창을 띄운다. */
+    /** 마커를 탭하면 그 포인트의 동작·시간·횟수를 바꾸는 창을 띄운다. */
     private fun editPoint(index: Int) {
         if (running || index !in config.points.indices) return
         // 정지 직후 남은 자동 터치가 마커에 닿은 경우는 무시
         if (SystemClock.uptimeMillis() - stoppedAt < STOP_GRACE_MS) return
         val point = config.points[index]
-        val theme = ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-        fun numberInput(value: Number) = EditText(theme).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            imeOptions = EditorInfo.IME_ACTION_DONE // 키보드에 '완료'가 떠서 다음다음 누를 필요 없음
-            setText(value.toString())
-            setSelectAllOnFocus(true)
+        val c = dialogTheme
+        var action = point.action
+        val delay = Ui.MsField(c, point.delayMs)
+        val taps = Ui.numberField(c, point.taps)
+        val tapDur = Ui.numberField(c, point.tapDurationMs)
+        val random = Ui.numberField(c, point.randomPercent)
+        val chance = Ui.numberField(c, point.chance)
+        val repeatSec = Ui.numberField(c, point.repeatSec)
+        val swipeDist = Ui.numberField(c, point.swipeDp)
+        val swipeMs = Ui.numberField(c, point.swipeMs)
+        val allDelay = Ui.check(c, "모든 포인트에 같은 대기 시간 적용", false)
+        val (startRow, readStart) = hmsRow(c, point.startSec)
+        val (intervalRow, readInterval) = hmsRow(c, point.intervalSec)
+        val (durationRow, readDuration) = hmsRow(c, point.durationSec)
+
+        // 밀기 거리/시간 칸은 밀기일 때만, 누르는 시간은 터치일 때만 보인다
+        val swipeBox = Ui.column(c).apply {
+            addView(Ui.stepRow(c, "밀기 거리 (dp)", swipeDist, 50, 10))
+            addView(Ui.stepRow(c, "밀기 시간 (ms)", swipeMs, 50, 50, 59_000))
+            addView(Ui.hint(c, "화면 높이는 보통 700~900dp입니다. 시간이 길수록 천천히 정확하게 밀립니다."))
         }
-        fun label(s: String) = TextView(theme).apply {
-            text = s
-            setPadding(0, dp(8), 0, 0)
+        val tapDurRow = Ui.stepRow(c, "누르는 시간 (ms)\n0 = 기본값", tapDur, 10, 0, 2000)
+        fun syncAction() {
+            swipeBox.visibility = if (action != Action.TAP && action != Action.BACK) View.VISIBLE else View.GONE
+            tapDurRow.visibility = if (action == Action.TAP) View.VISIBLE else View.GONE
         }
-        val delayInput = numberInput(point.delayMs)
-        val tapsInput = numberInput(point.taps)
-        val swipeDistInput = numberInput(point.swipeDp)
-        val swipeMsInput = numberInput(point.swipeMs)
-        val chanceInput = numberInput(point.chance)
-        val randomInput = numberInput(point.randomPercent)
-        val repeatSecInput = numberInput(point.repeatSec)
-        val tapDurInput = numberInput(point.tapDurationMs)
-        val groupSizeInput = numberInput(point.groupSize)
-        val groupRepeatInput = numberInput(point.groupRepeat)
-        // 시/분/초 입력 한 줄
-        fun hmsRow(totalSec: Int): Pair<LinearLayout, () -> Int?> {
-            val h = numberInput(totalSec / 3600)
-            val m = numberInput(totalSec / 60 % 60)
-            val sec = numberInput(totalSec % 60)
-            val row = LinearLayout(theme).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                listOf(h to "시", m to "분", sec to "초").forEach { (e, unit) ->
-                    addView(e, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                    addView(TextView(theme).apply { text = "$unit " })
-                }
-            }
-            val read = {
-                val hv = h.text.toString().ifBlank { "0" }.toIntOrNull()
-                val mv = m.text.toString().ifBlank { "0" }.toIntOrNull()
-                val sv = sec.text.toString().ifBlank { "0" }.toIntOrNull()
-                if (hv == null || mv == null || sv == null || hv < 0 || mv < 0 || sv < 0) null
-                else Store.hmsToSec(hv, mv, sv)
-            }
-            return row to read
+        val actionBtn = pickerButton(c, { Action.entries.map { it.name to it.label } }, action.name, "동작") {
+            action = Action.valueOf(it)
+            syncAction()
         }
-        val (startRow, readStart) = hmsRow(point.startSec)
-        val (intervalRow, readInterval) = hmsRow(point.intervalSec)
-        val (durationRow, readDuration) = hmsRow(point.durationSec)
-        val scheduleBox = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label("시작: 실행을 누르고 나서 이만큼 뒤에 처음 실행"))
-            addView(startRow)
-            addView(label("반복 간격 (0 = 한 번만)"))
-            addView(intervalRow)
-            addView(label("반복 기간 (0 = 실행이 끝날 때까지)"))
-            addView(durationRow)
+        syncAction()
+
+        val scheduleBox = Ui.column(c).apply {
+            addView(Ui.label(c, "▶을 누르고 이만큼 뒤에 처음 실행")); addView(startRow)
+            addView(Ui.label(c, "반복 간격 (0 = 한 번만)")); addView(intervalRow)
+            addView(Ui.label(c, "반복 기간 (0 = 끝날 때까지)")); addView(durationRow)
             visibility = if (point.scheduled) View.VISIBLE else View.GONE
         }
-        val endingCheck = CheckBox(theme).apply {
-            text = "종결 동작 (기본 순서에서 빠지고, 전체 반복이 끝난 뒤 종결끼리 순서대로 1회 실행 · 검정 원)"
-            isChecked = point.ending
-        }
-        val scheduledCheck = CheckBox(theme).apply {
-            text = "예약 실행 (기본 순서에서 빠지고, 정한 시간에 끼어들어 위 설정대로 실행)"
-            isChecked = point.scheduled
-            setOnCheckedChangeListener { _, on -> scheduleBox.visibility = if (on) View.VISIBLE else View.GONE }
-        }
-        val swipeBox = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label("밀기 거리 (dp, 화면 높이는 보통 700~900)"))
-            addView(swipeDistInput)
-            addView(label("밀기 시간 (ms, 길수록 천천히·정확히 밀림)"))
-            addView(swipeMsInput)
-        }
-        val actionGroup = RadioGroup(theme)
-        Action.entries.forEachIndexed { i, a ->
-            actionGroup.addView(RadioButton(theme).apply {
-                id = View.generateViewId()
-                text = a.label
-                tag = a
-                isChecked = a == point.action
-            })
-        }
-        fun selectedAction(): Action =
-            actionGroup.findViewById<RadioButton>(actionGroup.checkedRadioButtonId)?.tag as? Action ?: Action.TAP
-        // 밀기 거리/시간 칸은 밀기일 때만 보인다 (터치·뒤로가기는 숨김)
-        fun usesSwipeBox(a: Action) = a != Action.TAP && a != Action.BACK
-        swipeBox.visibility = if (usesSwipeBox(point.action)) View.VISIBLE else View.GONE
-        actionGroup.setOnCheckedChangeListener { _, _ ->
-            swipeBox.visibility = if (usesSwipeBox(selectedAction())) View.VISIBLE else View.GONE
-        }
-        val normalBox = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label("동작 후 대기 시간 (ms, 최소 1)"))
-            addView(delayInput)
-            addView(label("연속 반복 횟수"))
-            addView(tapsInput)
-            addView(label("또는 N초 동안 반복 (0 = 위 '횟수'대로. 1 이상이면 그 시간 동안 이 포인트를 계속 실행)"))
-            addView(repeatSecInput)
-            addView(label("실행 확률 (%, 100 = 항상)"))
-            addView(chanceInput)
-            addView(label("랜덤 딜레이 ±% (0 = 끔. 누른 뒤 대기시간과 누르는 시간 둘 다 적용. 예: 30이면 100ms가 70~130ms로 매번 달라짐)"))
-            addView(randomInput)
-            addView(label("누르는 시간 (ms, 0 = 전체 설정값 사용. 이 포인트만 따로 지정)"))
-            addView(tapDurInput)
-        }
-        val groupBox = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label("그룹 묶을 포인트 수 (이 포인트부터, 1 = 묶지 않음)"))
-            addView(groupSizeInput)
-            addView(label("묶음 반복 횟수 (묶음 전체를 몇 번 실행)"))
-            addView(groupRepeatInput)
-            addView(label("'묶음 반복 횟수'는 그룹 수가 1이어도 적용됩니다 (이 포인트를 그 횟수만큼 반복). 묶음 안 각 포인트는 자기 '실행 확률'로 따로 실행됩니다."))
-        }
-        val advancedBox = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            addView(groupBox)
-            addView(endingCheck)
-            addView(scheduledCheck)
+        val (endingRow, endingSw) = Ui.switchRow(c, "종결 동작", "순서에서 빠지고, 전체 반복이 끝난 뒤 한 번 실행", point.ending)
+        val (schedRow, schedSw) = Ui.switchRow(c, "예약 실행", "순서에서 빠지고, 정한 시간에 끼어들어 실행", point.scheduled)
+        schedSw.setOnCheckedChangeListener { _, on -> scheduleBox.visibility = if (on) View.VISIBLE else View.GONE }
+        val advanced = Ui.column(c).apply {
+            addView(Ui.stepRow(c, "실행 확률 (%)", chance, 10, 0, 100))
+            addView(Ui.stepRow(c, "횟수 대신 시간으로 (초)\n0 = 횟수 사용", repeatSec, 5))
+            addView(endingRow)
+            addView(schedRow)
             addView(scheduleBox)
+            // 이미 쓰고 있는 고급 설정이 있으면 펼친 상태로 연다
+            visibility = if (point.scheduled || point.ending || point.chance < 100 || point.repeatSec > 0 || point.randomPercent > 0) View.VISIBLE else View.GONE
         }
-        val advancedToggle = TextView(theme).apply {
-            text = "고급 설정 (그룹·예약) ▾"
-            setPadding(0, dp(12), 0, dp(4))
-            setOnClickListener {
-                val show = advancedBox.visibility != View.VISIBLE
-                advancedBox.visibility = if (show) View.VISIBLE else View.GONE
-                text = if (show) "고급 설정 (그룹·예약) ▴" else "고급 설정 (그룹·예약) ▾"
-            }
-        }
-        // 그룹이나 예약이 이미 설정돼 있으면 고급 설정을 펼친 상태로 연다
-        if (point.groupSize > 1 || point.groupRepeat > 1 || point.scheduled || point.ending) {
-            advancedBox.visibility = View.VISIBLE
-            advancedToggle.text = "고급 설정 (그룹·예약) ▴"
-        }
-        var curIndex = index
-        var dialogRef: AlertDialog? = null
-        val orderLabel = TextView(theme).apply {
-            text = "순서: ${curIndex + 1}번 / 전체 ${config.points.size}개"
-            setPadding(0, dp(4), 0, dp(2))
-        }
-        fun moveBy(delta: Int) {
-            val j = curIndex + delta
-            if (j < 0 || j >= config.points.size) return
-            config.points.removeAt(curIndex)
-            config.points.add(j, point)
-            curIndex = j
-            saveConfig()
-            rebuildMarkers()
-            orderLabel.text = "순서: ${curIndex + 1}번 / 전체 ${config.points.size}개"
-            dialogRef?.setTitle("${curIndex + 1}번 포인트")
-        }
-        val orderRow = LinearLayout(theme).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(android.widget.Button(theme).apply { text = "◀ 앞으로"; setOnClickListener { moveBy(-1) } })
-            addView(android.widget.Button(theme).apply { text = "뒤로 ▶"; setOnClickListener { moveBy(1) } })
-            addView(android.widget.Button(theme).apply {
-                text = "삭제"
-                setOnClickListener {
-                    if (curIndex in config.points.indices) {
-                        pushDeleted(Store.removePoint(config.points, curIndex))
-                        saveConfig()
-                        rebuildMarkers()
-                        Toast.makeText(this@ClickService, "삭제됨 (－ 길게 누르면 되돌리기)", Toast.LENGTH_SHORT).show()
-                    }
-                    dialogRef?.dismiss()
-                }
-            })
-        }
-        val box = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(orderLabel)
-            addView(orderRow)
-            addView(label("동작"))
-            addView(actionGroup)
-            addView(swipeBox)
-            addView(normalBox)
-            addView(advancedToggle)
-            addView(advancedBox)
+        val toggle = Ui.text(c, "", 14f, Ui.ACCENT, true).apply {
+            setPadding(0, dp(14), 0, dp(8))
+            fun sync() { text = if (advanced.visibility == View.VISIBLE) "고급 설정 접기 ▴" else "고급 설정 (랜덤 · 확률 · 예약 · 종결) ▾" }
+            sync()
+            setOnClickListener { advanced.visibility = if (advanced.visibility == View.VISIBLE) View.GONE else View.VISIBLE; sync() }
         }
 
-        // 입력칸 바깥을 누르면 키보드를 닫아 '저장' 버튼이 보이게 한다
-        box.isFocusableInTouchMode = true
-        box.setOnClickListener {
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-            imm.hideSoftInputFromWindow(box.windowToken, 0)
-            box.requestFocus()
+        var dialog: AlertDialog? = null
+        val order = Ui.text(c, "", 13f, Ui.SUB)
+        fun title() {
+            val at = config.points.indexOfFirst { it === point }
+            dialog?.setTitle("${at + 1}번 포인트")
+            order.text = "순서 ${at + 1} / ${config.points.size}"
         }
-        val scroll = ScrollView(theme).apply { addView(box) }
-        val apply = { delay: Long, taps: Int ->
-            point.delayMs = delay
-            point.taps = taps
+        fun moveBy(d: Int) {
+            val at = config.points.indexOfFirst { it === point }
+            if (running || at < 0 || at + d !in config.points.indices) return
+            Store.movePoint(config.points, at, at + d)
             saveConfig()
-            rebuildMarkers() // 그룹을 바꾸면 이웃 번호도 바뀌므로 전체를 다시 그린다
+            rebuildMarkers()
+            title()
         }
-        val dialog = AlertDialog.Builder(theme)
-            .setTitle("${index + 1}번 포인트")
-            .setView(scroll)
-            .setPositiveButton("저장") { _, _ ->
-                val delay = delayInput.text.toString().toLongOrNull()
-                val taps = tapsInput.text.toString().toIntOrNull()
-                val dist = swipeDistInput.text.toString().toIntOrNull()
-                val swipeMs = swipeMsInput.text.toString().toLongOrNull()
-                val chance = chanceInput.text.toString().toIntOrNull()
-                val startSec = readStart()
-                val intervalSec = readInterval()
-                val durationSec = readDuration()
-                if (startSec == null || intervalSec == null || durationSec == null) {
-                    Toast.makeText(this, "예약 시간은 0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
-                } else if (delay == null || delay < 1 || taps == null || taps < 1 ||
-                    dist == null || dist < 10 || swipeMs == null || swipeMs < 50 ||
-                    chance == null || chance !in 0..100
-                ) {
-                    Toast.makeText(
-                        this, "대기 1 이상, 횟수 1 이상, 밀기 거리 10 이상, 밀기 시간 50 이상, 확률 0~100으로 입력하세요",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                } else if (groupSizeInput.text.toString().toIntOrNull().let { it == null || it < 1 } ||
-                    groupRepeatInput.text.toString().toIntOrNull().let { it == null || it < 1 }
-                ) {
-                    Toast.makeText(this, "그룹 수와 묶음 반복은 1 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
-                } else {
-                    point.groupSize = groupSizeInput.text.toString().toInt()
-                    point.groupRepeat = groupRepeatInput.text.toString().toInt().coerceAtMost(100_000)
-                    point.action = selectedAction()
-                    point.swipeDp = dist
-                    point.swipeMs = swipeMs
-                    point.chance = chance
-                    point.randomPercent = (randomInput.text.toString().toIntOrNull() ?: 0).coerceIn(0, 100)
-                    point.repeatSec = (repeatSecInput.text.toString().toIntOrNull() ?: 0).coerceAtLeast(0)
-                    point.tapDurationMs = (tapDurInput.text.toString().toLongOrNull() ?: 0L).coerceIn(0, 2000)
-                    point.ending = endingCheck.isChecked
-                    point.scheduled = scheduledCheck.isChecked
-                    point.startSec = startSec
-                    point.intervalSec = intervalSec
-                    point.durationSec = durationSec
-                    apply(delay, taps)
+        val orderRow = Ui.row(c).apply {
+            fun lp(w: Float) = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, w).apply { leftMargin = dp(6) }
+            addView(order, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f))
+            addView(Ui.button(c, "앞으로") { moveBy(-1) }, lp(1f))
+            addView(Ui.button(c, "뒤로") { moveBy(1) }, lp(1f))
+            addView(Ui.button(c, "삭제", 2) {
+                val at = config.points.indexOfFirst { it === point }
+                if (!running && at >= 0) {
+                    pushDeleted(Store.removePoint(config.points, at))
+                    saveConfig()
+                    rebuildMarkers()
+                    Toast.makeText(this@ClickService, "삭제했습니다 (더보기 → 되돌리기로 복구)", Toast.LENGTH_SHORT).show()
+                }
+                dialog?.dismiss()
+            }, lp(1f))
+        }
+        // 자주 바꾸는 것부터: 대기 → 횟수 → 동작 → 반복 구간 → 순서 → 고급
+        val inLoop = Loops.spans(config.points).lastOrNull { index in it.from..it.to }
+        advanced.addView(Ui.stepRow(c, "랜덤 딜레이 (±%)", random, 5, 0, 100), 0)
+        advanced.addView(Ui.hint(c, "30이면 100ms가 매번 70~130ms로 달라집니다. 누르는 시간에도 적용됩니다."), 1)
+        val box = Ui.column(c).apply {
+            addView(Ui.fieldRow(c, "대기 시간", delay.view, 190))
+            addView(Ui.quickRow(c, listOf(1L to "1ms", 50L to "50ms", 100L to "0.1초", 500L to "0.5초", 1000L to "1초", 3000L to "3초").map { (v, t) -> t to { delay.set(v) } }), Ui.wide(dp(2)))
+            if (config.points.size > 1) addView(allDelay)
+            addView(Ui.stepRow(c, "연속 횟수", taps, 1, 1))
+            addView(Ui.fieldRow(c, "동작", actionBtn, 156))
+            addView(swipeBox)
+            addView(tapDurRow)
+            addView(Ui.button(c, if (inLoop == null) "반복 구간 만들기" else "반복 구간: ${inLoop.from + 1}~${inLoop.to + 1}번 × ${inLoop.times}회") { showRepeatDialog(index) }, Ui.wide(dp(8)))
+            addView(toggle)
+            addView(advanced)
+            addView(orderRow)
+        }
+        fun trySave(): String? {
+            fun int(e: EditText) = e.text.toString().ifBlank { "0" }.toIntOrNull()
+            val vDelay = delay.read()
+            val vTaps = int(taps)
+            val vDur = tapDur.text.toString().ifBlank { "0" }.toLongOrNull()
+            val vRandom = int(random)
+            val vChance = int(chance)
+            val vRepeat = int(repeatSec)
+            val vDist = int(swipeDist)
+            val vSwipe = swipeMs.text.toString().toLongOrNull()
+            val st = readStart(); val iv = readInterval(); val du = readDuration()
+            return when {
+                vDelay == null || vDelay < 1 -> "'대기 시간'은 1ms 이상으로 입력하세요"
+                vTaps == null || vTaps < 1 -> "'연속 횟수'는 1 이상으로 입력하세요"
+                vDur == null || vDur !in 0..2000 -> "'누르는 시간'은 0~2000으로 입력하세요"
+                vRandom == null || vRandom !in 0..100 -> "'랜덤 딜레이'는 0~100으로 입력하세요"
+                vChance == null || vChance !in 0..100 -> "'실행 확률'은 0~100으로 입력하세요"
+                vRepeat == null || vRepeat < 0 -> "'이 시간 동안 반복'은 0 이상으로 입력하세요"
+                vDist == null || vDist < 10 -> "'밀기 거리'는 10 이상으로 입력하세요"
+                vSwipe == null || vSwipe !in 50..59_000 -> "'밀기 시간'은 50~59000으로 입력하세요"
+                st == null || iv == null || du == null -> "예약 시간은 0 이상의 숫자로 입력하세요"
+                else -> {
+                    point.action = action
+                    point.delayMs = vDelay
+                    point.taps = vTaps
+                    point.tapDurationMs = vDur
+                    point.randomPercent = vRandom
+                    point.chance = vChance
+                    point.repeatSec = vRepeat
+                    point.swipeDp = vDist
+                    point.swipeMs = vSwipe
+                    if (allDelay.isChecked) config.points.forEach { it.delayMs = vDelay }
+                    point.ending = endingSw.isChecked
+                    point.scheduled = schedSw.isChecked
+                    point.startSec = st
+                    point.intervalSec = iv
+                    point.durationSec = du
+                    saveConfig()
+                    rebuildMarkers()
+                    null
                 }
             }
-            .setNeutralButton("기본값 ${config.defaultDelayMs}ms") { _, _ ->
-                apply(config.defaultDelayMs, point.taps)
+        }
+        // 여러 포인트를 창을 닫지 않고 이어서 고칠 수 있게 한다
+        val next = if (config.points.size > 1) "저장하고 다음" to { d: AlertDialog ->
+            val error = if (running) "실행 중에는 바꿀 수 없습니다" else trySave()
+            if (error != null) {
+                Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            } else {
+                val at = config.points.indexOfFirst { it === point }
+                d.dismiss()
+                editPoint((at + 1) % config.points.size)
             }
-            .setNegativeButton("취소", null)
-            .create()
-        dialogRef = dialog
-        dialog.window?.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        dialog.show()
+        } else null
+        dialog = showForm("${index + 1}번 포인트", box, neutral = next) { trySave() }
+        title()
     }
 
     private fun removeMarkers() {
@@ -1436,11 +1521,16 @@ class ClickService : AccessibilityService() {
         }
     }
 
+    private var lastAutoViewAt = 0L
     private fun updateInfo() {
         if (!::infoText.isInitialized) return
         val newInfo = if (running && startAt > 0) {
             val sec = ((startAt - SystemClock.uptimeMillis()).coerceAtLeast(0) + 999) / 1000
-            val head = if (scheduleSessions.isNotEmpty()) "${sessionIdx + 2}번 세션까지" else "시작까지"
+            val head = when {
+                autoPhase != AutoPhase.NONE -> "본 매크로"
+                scheduleSessions.isNotEmpty() -> "${sessionFireAt.indexOfFirst { it == startAt } + 1}번까지"
+                else -> "시작까지"
+            }
             "$head\n${formatSec(sec.toInt())}"
         } else if (running) {
             val total = if (activeRepeat == 0) "∞" else activeRepeat.toString()
@@ -1450,13 +1540,18 @@ class ClickService : AccessibilityService() {
             } else {
                 ""
             }
-            "${cycle + 1}/$total$left"
+            val autoLeft = if (autoFireAt > 0L) "\n" + Ui.hms((autoFireAt - SystemClock.uptimeMillis() + 999) / 1000) else ""
+            if (autoPhase == AutoPhase.READ) "타이머\n읽는 중" else "${cycle + 1}/$total$left$autoLeft"
         } else {
             val name = config.currentMacro.let { if (it.length > 6) it.take(5) + "…" else it }
             if (name.isEmpty()) "${config.points.size}개" else "${config.points.size}개\n$name"
         }
         // 1ms 연타처럼 묶음이 초당 수십~수백 번 돌 때, 같은 글자를 계속 다시 그리지 않도록 바뀔 때만 갱신한다
         if (infoText.text.toString() != newInfo) infoText.text = newInfo
+        if (autoPhase != AutoPhase.NONE && SystemClock.uptimeMillis() - lastAutoViewAt >= 500) {
+            lastAutoViewAt = SystemClock.uptimeMillis()
+            updateScheduleView()
+        }
     }
 
     // ---------------------------------------------------------- point edits
@@ -1471,7 +1566,7 @@ class ClickService : AccessibilityService() {
         // 마지막 포인트의 대기·횟수·확률·동작만 이어받고, 예약/종결/그룹은 끈 '보통 포인트'로 만든다.
         // (예약·종결·그룹이 실수로 딸려와 "지정했는데 동작 안 함"이 생기던 문제 방지)
         val last = config.points.lastOrNull()
-        Store.trimLastGroup(config.points)
+        Store.trimLoops(config.points)
         config.points.add(
             if (last != null) ClickPoint(
                 x, y,
@@ -1489,7 +1584,7 @@ class ClickService : AccessibilityService() {
         pushDeleted(Store.removePoint(config.points, config.points.lastIndex))
         saveConfig()
         rebuildMarkers()
-        Toast.makeText(this, "삭제됨 (－ 길게 누르면 되돌리기)", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "삭제했습니다 (되돌리기로 복구)", Toast.LENGTH_SHORT).show()
     }
 
     private fun pushDeleted(restore: () -> Unit) {
@@ -1515,264 +1610,381 @@ class ClickService : AccessibilityService() {
     private fun overlayDialog(builder: AlertDialog.Builder): AlertDialog =
         builder.create().apply { window?.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) }
 
-    private val dialogTheme get() = ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+    private val dialogTheme get() = Ui.dialogContext(this)
 
-    /** 전체 반복 횟수를 패널에서 바로 정한다. */
-    private fun showRepeatDialog() {
+    /** 전체 반복 횟수와, 일부 포인트만 되풀이하는 반복 구간을 정한다. point: 이 포인트로 새 구간을 하나 만들어 둔다. */
+    private fun showRepeatDialog(point: Int = -1) {
         if (running) return
-        val theme = dialogTheme
-        val input = EditText(theme).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            imeOptions = EditorInfo.IME_ACTION_DONE
-            setText(config.repeat.toString())
-            setSelectAllOnFocus(true)
+        val c = dialogTheme
+        val input = Ui.numberField(c, if (config.repeat == 0) 1 else config.repeat)
+        val (timeRow, readTime) = hmsRow(c, config.maxRunSeconds)
+        val countBox = Ui.stepRow(c, "몇 번 반복할까요", input, 1, 1)
+        val timeBox = Ui.column(c).apply { addView(Ui.label(c, "이 시간 동안 반복하고 멈춤")); addView(timeRow) }
+        val hint = Ui.hint(c, "정지 버튼을 누를 때까지 계속 반복합니다.")
+        fun sync(i: Int) {
+            hint.visibility = if (i == 0) View.VISIBLE else View.GONE
+            countBox.visibility = if (i == 1) View.VISIBLE else View.GONE
+            timeBox.visibility = if (i == 2) View.VISIBLE else View.GONE
         }
-        // 시간 동안 반복: 시/분/초 입력
-        fun timeField(v: Int) = EditText(theme).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            imeOptions = EditorInfo.IME_ACTION_DONE
-            setText(v.toString())
-            setSelectAllOnFocus(true)
-        }
-        val hIn = timeField(config.maxRunSeconds / 3600)
-        val mIn = timeField(config.maxRunSeconds / 60 % 60)
-        val sIn = timeField(config.maxRunSeconds % 60)
-        val timeRow = LinearLayout(theme).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            listOf(hIn to "시", mIn to "분", sIn to "초").forEach { (e, u) ->
-                addView(e, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                addView(TextView(theme).apply { text = "$u " })
+        val mode = Ui.Chips(c, listOf("무한", "횟수", "시간"), if (config.maxRunSeconds > 0) 2 else if (config.repeat > 0) 1 else 0) { sync(it) }
+        sync(mode.index)
+
+        // ---- 반복 구간
+        val count = config.points.size
+        class Row(val view: View, var from: Int, var to: Int, val times: EditText) {
+            fun read(): LoopSpan? {
+                val n = times.text.toString().toIntOrNull() ?: return null
+                return if (from <= to && n in 1..Loops.MAX_TIMES) LoopSpan(from, to, n) else null
             }
         }
-        val box = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(TextView(theme).apply { text = "매크로 한 바퀴를 몇 번 반복할지 (0 = 무한)" })
-            addView(input)
-            addView(TextView(theme).apply {
-                text = "또는 이 시간 동안 반복 (0이 아니면 횟수와 상관없이 이 시간이 지나면 정지)"
-                setPadding(0, dp(14), 0, dp(2))
-            })
-            addView(timeRow)
+        val rows = mutableListOf<Row>()
+        val rowsBox = Ui.column(c)
+        val preview = Ui.text(c, "", 13f, Ui.INK)
+        /** 잘못된 구간이 있으면 그 이유 */
+        fun problem(): String? {
+            val list = rows.map { it.read() ?: return "반복 구간은 앞 번호부터 뒤 번호까지로, 횟수는 1 이상으로 정하세요" }
+            return Loops.crossing(list)?.let { (a, b) ->
+                "${a.from + 1}~${a.to + 1}번과 ${b.from + 1}~${b.to + 1}번 구간이 엇갈립니다. 한쪽이 다른 쪽 안에 완전히 들어가야 합니다"
+            }
         }
-        overlayDialog(
-            AlertDialog.Builder(theme)
-                .setTitle("전체 반복")
-                .setView(box)
-                .setPositiveButton("저장") { _, _ ->
-                    val rp = input.text.toString().ifBlank { "0" }.toIntOrNull()
-                    val h = hIn.text.toString().ifBlank { "0" }.toIntOrNull()
-                    val m = mIn.text.toString().ifBlank { "0" }.toIntOrNull()
-                    val s = sIn.text.toString().ifBlank { "0" }.toIntOrNull()
-                    if (rp == null || rp < 0 || h == null || m == null || s == null || h < 0 || m < 0 || s < 0) {
-                        Toast.makeText(this, "0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
-                    } else {
-                        config.repeat = rp
-                        config.maxRunSeconds = Store.hmsToSec(h, m, s)
-                        saveConfig()
-                        val msg = when {
-                            config.maxRunSeconds > 0 -> "${h}시 ${m}분 ${s}초 동안 반복"
-                            rp == 0 -> "무한 반복"
-                            else -> "$rp 회 반복"
-                        }
-                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                    }
+        fun refresh() {
+            val bad = problem()
+            preview.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
+            preview.setTextColor(if (bad == null) Ui.INK else Ui.RED)
+            preview.text = bad ?: ("실행 순서:  " + loopText(rows.map { it.read()!! }))
+        }
+        val watcher = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, n: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, n: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) = refresh()
+        }
+        fun addRow(s: LoopSpan) {
+            lateinit var row: Row
+            val items = { (0 until count).map { it.toString() to "${it + 1}번" } }
+            val times = Ui.numberField(c, s.times)
+            lateinit var card: LinearLayout
+            card = Ui.column(c).apply {
+                background = Ui.round(Color.WHITE, dp(14).toFloat(), Ui.LINE, dp(1))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                addView(Ui.row(c).apply {
+                    val lp = { LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
+                    addView(pickerButton(c, items, "${s.from}", "어디부터") { row.from = it.toInt(); refresh() }, lp())
+                    addView(Ui.text(c, "부터", 13f, Ui.SUB).apply { setPadding(dp(6), 0, dp(10), 0) })
+                    addView(pickerButton(c, items, "${s.to}", "어디까지") { row.to = it.toInt(); refresh() }, lp())
+                    addView(Ui.text(c, "까지", 13f, Ui.SUB).apply { setPadding(dp(6), 0, 0, 0) })
+                })
+                addView(Ui.row(c).apply {
+                    setPadding(0, dp(6), 0, 0)
+                    addView(Ui.stepper(c, times, 1, 1, Loops.MAX_TIMES), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(Ui.text(c, "번 되풀이", 13f, Ui.SUB).apply { setPadding(dp(2), 0, dp(10), 0) })
+                    addView(Ui.button(c, "삭제", 2) { rowsBox.removeView(card); rows.removeAll { it.view === card }; refresh() })
+                })
+            }
+            row = Row(card, s.from, s.to, times)
+            rows.add(row)
+            rowsBox.addView(card, Ui.wide(dp(8)))
+            times.addTextChangedListener(watcher)
+        }
+        Loops.spans(config.points).forEach { addRow(it) }
+        if (point in 0 until count && rows.none { r -> r.read()?.let { point in it.from..it.to } == true }) addRow(LoopSpan(point, point, 2))
+        refresh()
+
+        val box = Ui.column(c).apply {
+            addView(Ui.label(c, "전체 반복"))
+            addView(mode.view, Ui.wide())
+            addView(Ui.space(c, 6))
+            addView(hint); addView(countBox); addView(timeBox)
+            addView(Ui.label(c, "반복 구간"))
+            addView(Ui.hint(c, "일부 포인트만 여러 번 되풀이합니다. 구간 안에 구간을 넣을 수도 있습니다. 예: 1~5번을 10번, 그 안에서 2~3번은 5번씩"))
+            addView(rowsBox)
+            addView(preview.apply { setPadding(dp(2), dp(10), dp(2), 0) })
+            if (count > 0) addView(Ui.button(c, "＋ 구간 추가") { addRow(LoopSpan(0, count - 1, 2)); refresh() }, Ui.wide(dp(10)))
+        }
+        showForm("반복", box) {
+            val n = input.text.toString().toIntOrNull()
+            val sec = readTime()
+            when {
+                mode.index == 1 && (n == null || n < 1) -> "반복 횟수는 1 이상으로 입력하세요"
+                mode.index == 2 && (sec == null || sec < 1) -> "시간을 1초 이상으로 입력하세요"
+                config.points.size != count -> "그 사이 포인트가 바뀌었습니다. 창을 닫고 다시 열어 주세요"
+                problem() != null -> problem()
+                else -> {
+                    config.repeat = if (mode.index == 1) n!! else 0
+                    config.maxRunSeconds = if (mode.index == 2) sec!! else 0
+                    Loops.set(config.points, rows.map { it.read()!! })
+                    saveConfig()
+                    rebuildMarkers()
+                    Toast.makeText(this, when (mode.index) { 0 -> "무한 반복"; 1 -> "${n}회 반복"; else -> "${formatSec(sec!!)} 동안 반복" }, Toast.LENGTH_SHORT).show()
+                    null
                 }
-                .setNegativeButton("취소", null)
-        ).show()
+            }
+        }
     }
 
-    /** 패널에서 바로 예약 세션과 유지 탭을 편집한다 (설정 화면 없이). */
-    private fun showScheduleDialog() {
-        if (running) return
-        val theme = dialogTheme
-        fun numberInput(value: Int, width: Int) = EditText(theme).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(value.toString())
-            layoutParams = LinearLayout.LayoutParams(dp(width), LinearLayout.LayoutParams.WRAP_CONTENT)
+    /** 반복 구간을 "1 [2 3]×5 4" 처럼 한 줄로 보여준다. */
+    private fun loopText(spans: List<LoopSpan>): String {
+        val sorted = spans.sortedByDescending { it.to - it.from }
+        return config.points.indices.joinToString(" ") { i ->
+            sorted.filter { it.from == i }.joinToString("") { "[" } + (i + 1) +
+                sorted.reversed().filter { it.to == i }.joinToString("") { "]×${it.times}" }
         }
-        fun small(t: String) = TextView(theme).apply { text = t }
+    }
 
-        val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
-        // 각 세션 행의 입력칸을 들고 있다가 저장할 때 읽는다
-        data class Row(val view: View, val h: EditText, val m: EditText, val s: EditText, val rep: EditText, val inf: CheckBox, val macro: () -> String)
+    /** 예약: 시간을 정해 여러 매크로를 실행하거나, 화면의 타이머를 읽어 자동으로 맞춘다. */
+    private fun showScheduleDialog(tab: Int = -1) {
+        if (running) return
+        val c = dialogTheme
+        val a = Store.loadAuto(this)
+        var dialog: AlertDialog? = null
+
+        // ---- 시간 예약
+        class Row(val view: View, val read: () -> RunSession?)
         val rows = mutableListOf<Row>()
-        fun addRow(startSec: Int, repeats: Int, macroName: String) {
-            val h = numberInput(startSec / 3600, 40)
-            val m = numberInput(startSec / 60 % 60, 40)
-            val s = numberInput(startSec % 60, 40)
-            val rep = numberInput(if (repeats == 0) 1 else repeats, 44)
-            // 반복을 '무한'으로 (0회). 체크하면 숫자 칸은 쓰지 않는다. 마지막 세션이면 ■ 정지까지 계속 돈다.
-            val inf = CheckBox(theme).apply {
-                text = "무한"
-                isChecked = repeats == 0
-            }
-            fun syncInf() { rep.isEnabled = !inf.isChecked; rep.alpha = if (inf.isChecked) 0.4f else 1f }
+        val rowsBox = Ui.column(c)
+        val macroItems = { listOf("" to "현재 매크로") + Store.macroNames(this).map { it to it } }
+        fun addRow(s: RunSession) {
+            var macro = s.macro
+            val (timeRow, readTime) = hmsRow(c, s.startSec)
+            val rep = Ui.numberField(c, if (s.repeats == 0) 1 else s.repeats)
+            val inf = Ui.check(c, "무한", s.repeats == 0)
+            fun syncInf() { rep.isEnabled = !inf.isChecked; rep.alpha = if (inf.isChecked) 0.35f else 1f }
             inf.setOnCheckedChangeListener { _, _ -> syncInf() }
             syncInf()
-            var macroSel = macroName
-            val macroBtn = android.widget.Button(theme)
-            macroBtn.text = "매크로: " + macroSel.ifEmpty { "현재" }
-            macroBtn.setOnClickListener {
-                val names = Store.macroNames(this@ClickService)
-                val items = (listOf("현재 매크로") + names).toTypedArray()
-                overlayDialog(
-                    AlertDialog.Builder(theme)
-                        .setTitle("이 세션에 실행할 매크로")
-                        .setItems(items) { _, which ->
-                            macroSel = if (which == 0) "" else items[which]
-                            macroBtn.text = "매크로: " + macroSel.ifEmpty { "현재" }
-                        }
-                ).show()
-            }
-            lateinit var row: LinearLayout
-            val del = TextView(theme).apply {
-                text = "  ✕"
-                setOnClickListener { rowsBox.removeView(row); rows.removeAll { it.view === row } }
-            }
-            row = LinearLayout(theme).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(0, dp(6), 0, dp(10))
-                addView(macroBtn)
-                addView(LinearLayout(theme).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(h); addView(small("시 ")); addView(m); addView(small("분 ")); addView(s); addView(small("초"))
+            val timeLabel = Ui.label(c, "")
+            fun syncLabel(i: Int) { timeLabel.text = if (i == 1) "앞 예약이 끝나고 이만큼 뒤 (0 = 바로)" else "▶을 누르고 이만큼 뒤" }
+            val kind = Ui.Chips(c, listOf("시간 정하기", "앞 예약 끝나면"), if (s.afterPrev) 1 else 0) { syncLabel(it) }
+            syncLabel(kind.index)
+            lateinit var card: LinearLayout
+            card = Ui.column(c).apply {
+                background = Ui.round(Color.WHITE, dp(14).toFloat(), Ui.LINE, dp(1))
+                setPadding(dp(12), dp(10), dp(12), dp(12))
+                addView(Ui.row(c).apply {
+                    addView(pickerButton(c, macroItems, macro, "실행할 매크로") { macro = it }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(Ui.button(c, "삭제", 2) { rowsBox.removeView(card); rows.removeAll { it.view === card } }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
                 })
-                addView(LinearLayout(theme).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(rep); addView(small("회 반복 ")); addView(inf); addView(small("   ")); addView(del)
+                addView(kind.view, Ui.wide(dp(8)))
+                addView(timeLabel); addView(timeRow)
+                addView(Ui.row(c).apply {
+                    setPadding(0, dp(8), 0, 0)
+                    addView(Ui.text(c, "반복", 14f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(Ui.stepper(c, rep, 1, 1), LinearLayout.LayoutParams(dp(134), LinearLayout.LayoutParams.WRAP_CONTENT))
+                    addView(Ui.text(c, " 회  ", 13f, Ui.SUB)); addView(inf)
                 })
             }
-            rows.add(Row(row, h, m, s, rep, inf) { macroSel })
-            rowsBox.addView(row)
-        }
-        config.sessions.forEach { addRow(it.startSec, it.repeats, it.macro) }
-
-        val keepAlive = numberInput(config.keepAliveSec, 56)
-        val addBtn = TextView(theme).apply {
-            text = "＋ 세션 추가"
-            setPadding(0, dp(8), 0, dp(8))
-            setOnClickListener { addRow(0, 1, "") }
-        }
-        val box = LinearLayout(theme).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(8), dp(18), 0)
-            addView(small("예약 세션 (여러 매크로를 각각 다른 시간에) — ▶을 누른 시점 기준으로, 각 세션의 '매크로'를 정한 시간에 실행합니다. 다음 세션 시간이 되면 앞 매크로가 실행 중이어도 끊고 그 매크로로 바꿉니다(선점). '현재'로 두면 지금 매크로를 실행합니다. 세션이 없으면 바로 실행됩니다."))
-            addView(rowsBox)
-            addView(addBtn)
-            addView(small("대기 중 유지 탭 간격 (초, 0=끔). 대기 동안 1번 포인트를 눌러 게임이 끊기는 것을 막습니다. (모든 매크로 공통)"))
-            addView(LinearLayout(theme).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(keepAlive); addView(small(" 초"))
+            rows.add(Row(card) {
+                val t = readTime()
+                val n = rep.text.toString().ifBlank { "1" }.toIntOrNull()
+                if (t == null || (!inf.isChecked && (n == null || n < 1))) null
+                else RunSession(t, if (inf.isChecked) 0 else n!!, macro, kind.index == 1)
             })
+            rowsBox.addView(card, Ui.wide(dp(8)))
         }
-        val dialog = overlayDialog(
-            AlertDialog.Builder(theme)
-                .setTitle("예약 실행")
-                .setView(ScrollView(theme).apply { addView(box) })
-                .setPositiveButton("저장") { _, _ ->
-                    val newSessions = mutableListOf<RunSession>()
-                    for (r in rows) {
-                        val hv = r.h.text.toString().ifBlank { "0" }.toIntOrNull()
-                        val mv = r.m.text.toString().ifBlank { "0" }.toIntOrNull()
-                        val sv = r.s.text.toString().ifBlank { "0" }.toIntOrNull()
-                        val infinite = r.inf.isChecked
-                        val rpField = r.rep.text.toString().ifBlank { "1" }.toIntOrNull()
-                        if (hv == null || mv == null || sv == null || rpField == null || hv < 0 || mv < 0 || sv < 0 || (!infinite && rpField < 1)) {
-                            Toast.makeText(this, "시간은 0 이상, 횟수는 1 이상으로 입력하세요 ('무한' 체크 시 끝까지)", Toast.LENGTH_SHORT).show()
-                            return@setPositiveButton
-                        }
-                        val rp = if (infinite) 0 else rpField
-                        newSessions.add(RunSession(Store.hmsToSec(hv, mv, sv), rp, r.macro()))
-                    }
-                    newSessions.sortBy { it.startSec }
-                    val ka = keepAlive.text.toString().ifBlank { "0" }.toIntOrNull()
-                    if (ka == null || ka < 0) {
-                        Toast.makeText(this, "유지 탭 간격은 0 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
-                        return@setPositiveButton
-                    }
+        config.sessions.forEach { addRow(it) }
+        val timeTab = Ui.column(c).apply {
+            addView(Ui.hint(c, "▶을 누른 때부터 시간을 셉니다. 다음 예약 시간이 되면 앞 매크로가 실행 중이어도 끊고 넘어갑니다. 예약이 없으면 바로 실행됩니다."))
+            addView(rowsBox)
+            addView(Ui.button(c, "＋ 예약 추가") { addRow(RunSession(0, 1, "", afterPrev = rows.isNotEmpty())) }, Ui.wide(dp(10)))
+        }
+
+        // ---- 타이머 자동
+        val none = { t: String -> { listOf("" to t) + Store.macroNames(this).map { it to it } } }
+        val mainRep = Ui.numberField(c, a.mainRepeats)
+        val offset = Ui.numberField(c, if (a.offsetMs % 1000 == 0) a.offsetMs / 1000 else a.offsetMs / 1000.0, signed = true)
+        val settle = Ui.numberField(c, if (a.settleMs % 1000 == 0) a.settleMs / 1000 else a.settleMs / 1000.0, signed = true)
+        val retries = Ui.numberField(c, a.retries)
+        val hm = Ui.Chips(c, listOf("분:초", "시:분"), if (a.twoIsHourMinute) 1 else 0)
+        val (loopRow, loopSw) = Ui.switchRow(c, "끝나면 처음부터 되풀이", "본 매크로가 끝나면 다시 타이머를 읽으러 갑니다", a.loop)
+        fun readAuto(): String? {
+            val r = mainRep.text.toString().toIntOrNull()
+            val o = offset.text.toString().ifBlank { "0" }.toDoubleOrNull()
+            val w = settle.text.toString().ifBlank { "0" }.toDoubleOrNull()
+            val t = retries.text.toString().ifBlank { "0" }.toIntOrNull()
+            return when {
+                r == null || r < 1 -> "본 매크로 반복은 1 이상으로 입력하세요"
+                o == null || o < -3600 || o > 3600 -> "시작 보정은 -3600~3600초로 입력하세요"
+                w == null || w < 0 || w > 120 -> "화면 대기는 0~120초로 입력하세요"
+                t == null || t !in 0..1000 -> "재시도는 0~1000으로 입력하세요"
+                else -> {
+                    a.mainRepeats = r
+                    a.offsetMs = Math.round(o * 1000).toInt()
+                    a.settleMs = Math.round(w * 1000).toInt()
+                    a.retries = t
+                    a.twoIsHourMinute = hm.index == 1
+                    a.loop = loopSw.isChecked
+                    null
+                }
+            }
+        }
+        fun step(n: Int, title: String, v: View, vararg more: View) = Ui.column(c).apply {
+            addView(Ui.row(c).apply {
+                setPadding(0, dp(14), 0, dp(6))
+                addView(Ui.text(c, "$n", 12f, Color.WHITE, true).apply { gravity = Gravity.CENTER; background = Ui.round(Ui.ACCENT, dp(11).toFloat()) }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(8) })
+                addView(Ui.text(c, title, 14f, Ui.INK, true))
+            })
+            addView(v, Ui.wide())
+            more.forEach { addView(it, Ui.wide(dp(6))) }
+        }
+        fun regionText() = if (a.hasRegion) "위치 다시 지정 (${a.right - a.left}×${a.bottom - a.top})" else "타이머 위치 지정"
+        val autoTab = Ui.column(c).apply {
+            addView(Ui.hint(c, "화면에 있는 타이머 숫자를 앱이 읽어서, 0이 되는 시각에 매크로를 자동으로 실행합니다."))
+            if (Build.VERSION.SDK_INT < 30) addView(Ui.hint(c, "처음에 화면 캡처 허용 창이 뜹니다. '다시 표시 안함'이 있으면 켜고 '시작하기'를 누르면 다음부터 묻지 않습니다."))
+            addView(step(1, "타이머 화면까지 가는 매크로", pickerButton(c, none("이동 없음 (항상 보임)"), a.goMacro, "이동 매크로") { a.goMacro = it }))
+            addView(step(2, "타이머 읽기", Ui.button(c, regionText()) {
+                readAuto()?.let { Toast.makeText(this@ClickService, it, Toast.LENGTH_LONG).show(); return@button }
+                Store.saveAuto(this@ClickService, a)
+                dialog?.dismiss()
+                pickRegion()
+            }, Ui.row(c).apply {
+                addView(Ui.text(c, "12:30 처럼 두 칸이면", 14f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(hm.view, LinearLayout.LayoutParams(dp(140), LinearLayout.LayoutParams.WRAP_CONTENT))
+            }, Ui.stepRow(c, "화면 뜨는 시간 (초)", settle, 1, 0, 120), Ui.stepRow(c, "못 읽으면 재시도 (번)", retries, 1, 0, 1000)))
+            addView(step(3, "원래 화면으로 돌아오는 매크로", pickerButton(c, none("복귀 없음"), a.backMacro, "복귀 매크로") { a.backMacro = it }))
+            addView(step(4, "기다리는 동안 돌릴 매크로", pickerButton(c, none("가만히 대기"), a.idleMacro, "대기 중 매크로") { a.idleMacro = it }))
+            addView(step(5, "시간이 되면 실행할 매크로", pickerButton(c, none("선택하세요"), a.mainMacro, "본 매크로") { a.mainMacro = it },
+                Ui.stepRow(c, "반복 (회)", mainRep, 1, 1), Ui.stepRow(c, "시작 보정 (초)\n-1 = 1초 먼저", offset, 1, -3600, 3600)))
+            addView(loopRow)
+            addView(Ui.button(c, "이동부터 읽기까지 시험하기") {
+                val err = readAuto() ?: if (!a.hasRegion) "먼저 타이머 위치를 지정하세요" else null
+                if (err != null) { Toast.makeText(this@ClickService, err, Toast.LENGTH_LONG).show(); return@button }
+                Store.saveAuto(this@ClickService, a)
+                dialog?.dismiss()
+                startAuto(test = true)
+            }, Ui.wide(dp(6)))
+        }
+        val keepAlive = Ui.numberField(c, config.keepAliveSec)
+        fun sync(i: Int) {
+            timeTab.visibility = if (i == 0) View.VISIBLE else View.GONE
+            autoTab.visibility = if (i == 1) View.VISIBLE else View.GONE
+        }
+        val tabs = Ui.Chips(c, listOf("시간 예약", "타이머 자동"), if (tab >= 0) tab else if (a.enabled) 1 else 0) { sync(it) }
+        sync(tabs.index)
+        val box = Ui.column(c).apply {
+            addView(tabs.view, Ui.wide(dp(4)))
+            addView(timeTab); addView(autoTab)
+            addView(Ui.space(c, 8))
+            addView(Ui.stepRow(c, "대기 중 유지 탭 (초)\n0 = 끔", keepAlive, 10))
+            addView(Ui.hint(c, "기다리는 동안 1번 포인트를 이 간격으로 눌러 게임이 끊기지 않게 합니다."))
+        }
+        dialog = showForm("예약", box) {
+            val ka = keepAlive.text.toString().ifBlank { "0" }.toIntOrNull()
+            val list = rows.map { it.read() }
+            val autoErr = readAuto()
+            when {
+                ka == null || ka < 0 -> "유지 탭 간격은 0 이상으로 입력하세요"
+                tabs.index == 0 && list.any { it == null } -> "시간은 0 이상, 횟수는 1 이상으로 입력하세요"
+                tabs.index == 1 && autoErr != null -> autoErr
+                tabs.index == 1 && !a.hasRegion -> "타이머 위치를 먼저 지정하세요"
+                tabs.index == 1 && a.mainMacro.isEmpty() -> "시간이 되면 실행할 매크로를 고르세요"
+                else -> {
+                    a.enabled = tabs.index == 1
+                    Store.saveAuto(this, a)
                     config.endMacro = "" // 종료 매크로 기능 제거: 예약 저장 시 항상 비운다
-                    config.sessions = newSessions
+                    if (list.none { it == null }) config.sessions = Store.sortSessions(list.filterNotNull())
                     config.keepAliveSec = ka
                     saveConfig()
                     rebuildMarkers()
-                    val sameTime = newSessions.groupBy { it.startSec }.any { it.value.size > 1 }
-                    val msg = if (sameTime) "저장했습니다. 단, 시작 시간이 같은 예약은 마지막 것만 실행됩니다 — 시간을 다르게 정하세요"
-                    else if (newSessions.isEmpty()) "예약을 비웠습니다 (바로 실행)"
-                    else "예약 ${newSessions.size}개 저장 — ▶로 시작"
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, if (a.enabled) "타이머 자동을 켰습니다. ▶로 시작하세요" else sessionSummary(config.sessions), Toast.LENGTH_LONG).show()
+                    null
                 }
-                .setNegativeButton("닫기", null)
-        )
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
-        dialog.show()
+            }
+        }
     }
 
-    /** 저장된 매크로 목록: ★로 즐겨찾기 등록(위로 정렬), 이름을 누르면 불러오기, 길게 누르면 삭제. */
+    /** 저장한 예약에 실행되지 않을 것이 있으면 알려준다. */
+    private fun sessionSummary(list: List<RunSession>): String {
+        if (list.isEmpty()) return "예약을 비웠습니다. ▶을 누르면 바로 실행됩니다"
+        val blocked = list.indices.firstOrNull { it > 0 && list[it].afterPrev && list[it - 1].repeats == 0 }
+        val same = list.filter { !it.afterPrev }.groupBy { it.startSec }.any { it.value.size > 1 }
+        return when {
+            blocked != null -> "저장했습니다. 단, ${blocked}번 예약이 무한이라 '앞 예약 끝나면'인 ${blocked + 1}번은 실행되지 않습니다"
+            same -> "저장했습니다. 단, 시작 시간이 같은 예약은 마지막 것만 실행됩니다"
+            else -> "예약 ${list.size}개 저장. ▶로 시작하세요"
+        }
+    }
+
+    /** 화면에서 타이머 자리를 네모로 지정하고, 그 자리에서 바로 읽어 볼 수 있게 한다. */
+    private fun pickRegion() {
+        if (running || regionPicker != null) return
+        CapturePermissionActivity.ensure(this) {
+            if (running || regionPicker != null || panel == null) return@ensure
+            panel?.visibility = View.GONE
+            refreshScreenSize()
+            regionPicker = RegionPicker(this, Store.loadAuto(this).regionFor(screenW, screenH), onTest = { r -> testRegion(r) }) { r ->
+                regionPicker = null
+                panel?.visibility = View.VISIBLE
+                applyMarkerVisibility()
+                if (r != null) Store.saveAuto(this, withRegion(Store.loadAuto(this), r))
+                showScheduleDialog(1)
+            }.also { it.start() }
+            markers.forEach { it.view.visibility = View.GONE }
+            scheduleView?.visibility = View.GONE
+        }
+    }
+
+    private fun withRegion(a: AutoTimer, r: Rect) = a.apply {
+        refreshScreenSize()
+        left = r.left; top = r.top; right = r.right; bottom = r.bottom
+        screenW = this@ClickService.screenW; screenH = this@ClickService.screenH
+    }
+
+    private fun testRegion(r: Rect) {
+        val picker = regionPicker ?: return
+        picker.info.text = "읽는 중…"
+        readTimer(withRegion(Store.loadAuto(this), r)) { _, text, reading, bmp ->
+            bmp?.recycle()
+            if (regionPicker !== picker) return@readTimer
+            picker.info.text = if (reading != null) "읽었습니다: ${Ui.hms(reading.seconds.toLong())}  (보인 글자: ${text.take(30)})"
+            else "시간을 찾지 못했습니다. 보인 글자: ${text.take(50).ifEmpty { "없음" }}"
+        }
+    }
+
+    /** 저장된 매크로 목록: 누르면 불러오고, ★로 위로 올리고, ⋯에서 이름 바꾸기·복사·공유·삭제. */
     private fun showMacroDialog() {
         if (running) return
-        val theme = dialogTheme
-        val rowsBox = LinearLayout(theme).apply { orientation = LinearLayout.VERTICAL }
+        val c = dialogTheme
+        val list = Ui.column(c).apply { setPadding(dp(14), dp(4), dp(14), dp(8)) }
         val dialog = overlayDialog(
-            AlertDialog.Builder(theme)
-                .setTitle("매크로 (★즐겨찾기 · 이름=불러오기 · 길게=삭제 · 📤=1개 공유)")
-                .setView(ScrollView(theme).apply { addView(rowsBox) })
+            AlertDialog.Builder(c)
+                .setTitle("매크로")
+                .setView(ScrollView(c).apply { addView(list) })
                 .setPositiveButton("현재 상태 저장") { _, _ -> showSaveMacroDialog() }
+                .setNeutralButton("가져오기") { _, _ -> showImportMacroDialog() }
                 .setNegativeButton("닫기", null)
         )
 
         fun populate() {
-            rowsBox.removeAllViews()
-            val all = Store.macroNames(this)
+            list.removeAllViews()
+            val info = Store.macroInfo(this)
             val favs = Store.favoriteNames(this)
-            // 즐겨찾기를 위로, 그 안에서는 이름순(= macroNames가 이미 정렬됨)
-            val ordered = all.filter { it in favs } + all.filter { it !in favs }
+            // 즐겨찾기를 위로, 그 안에서는 이름순
+            val ordered = info.keys.sorted().let { all -> all.filter { it in favs } + all.filter { it !in favs } }
             if (ordered.isEmpty()) {
-                rowsBox.addView(TextView(theme).apply {
-                    text = "'현재 상태 저장'을 눌러 지금 포인트와 설정을 이름 붙여 저장하세요."
-                    setPadding(dp(8), dp(12), dp(8), dp(12))
-                })
+                list.addView(Ui.hint(c, "아직 저장된 매크로가 없습니다.\n'현재 상태 저장'을 누르면 지금 포인트와 설정을 이름 붙여 저장합니다.").apply { setPadding(dp(8), dp(12), dp(8), dp(12)) })
                 return
             }
             for (name in ordered) {
                 val isFav = name in favs
-                val star = TextView(theme).apply {
-                    text = if (isFav) "★" else "☆"
-                    textSize = 22f
-                    setTextColor(if (isFav) Color.parseColor("#FFC107") else Color.GRAY)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(10), dp(10), dp(14), dp(10))
-                    setOnClickListener {
-                        Store.setFavorite(this@ClickService, name, !isFav)
-                        populate()
-                    }
-                }
-                val label = TextView(theme).apply {
-                    text = if (name == config.currentMacro) "✓ $name" else name
-                    textSize = 17f
-                    setPadding(0, dp(12), dp(8), dp(12))
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                val current = name == config.currentMacro
+                val r = dp(12).toFloat()
+                list.addView(Ui.row(c).apply {
+                    background = Ui.ripple(Ui.round(if (current) Ui.ACCENT_SOFT else Ui.FIELD, r), r)
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
                     setOnClickListener { dialog.dismiss(); loadMacro(name) }
-                    setOnLongClickListener { dialog.dismiss(); confirmDeleteMacro(name); true }
-                }
-                val shareBtn = TextView(theme).apply {
-                    text = "📤"
-                    textSize = 18f
-                    gravity = Gravity.CENTER
-                    setPadding(dp(10), dp(10), dp(10), dp(10))
-                    setOnClickListener { exportMacro(name) }
-                }
-                rowsBox.addView(LinearLayout(theme).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(star)
-                    addView(label)
-                    addView(shareBtn)
-                })
+                    addView(Ui.text(c, if (isFav) "★" else "☆", 20f, if (isFav) Color.parseColor("#FFB020") else Color.parseColor("#B8C0D4")).apply {
+                        gravity = Gravity.CENTER
+                        contentDescription = "즐겨찾기"
+                        setOnClickListener { Store.setFavorite(this@ClickService, name, !isFav); populate() }
+                    }, LinearLayout.LayoutParams(dp(40), dp(44)))
+                    addView(Ui.column(c).apply {
+                        addView(Ui.text(c, name, 15f, if (current) Ui.ACCENT else Ui.INK, true).apply { maxLines = 2 })
+                        addView(Ui.text(c, (if (current) "사용 중 · " else "") + info[name], 12f, Ui.SUB))
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(Ui.text(c, "⋯", 20f, Ui.SUB, true).apply {
+                        gravity = Gravity.CENTER
+                        contentDescription = "$name 더보기"
+                        setOnClickListener { macroMenu(name) { populate() } }
+                    }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                }, Ui.wide(dp(6)))
             }
         }
 
@@ -1780,19 +1992,40 @@ class ClickService : AccessibilityService() {
         dialog.show()
     }
 
-    /** 저장된 모든 매크로를 코드 하나로 묶어 공유한다. */
-    private fun exportAllMacros() {
-        val names = Store.macroNames(this)
-        if (names.isEmpty()) {
-            Toast.makeText(this, "저장된 매크로가 없습니다", Toast.LENGTH_SHORT).show()
-            return
+    private fun macroMenu(name: String, refresh: () -> Unit) {
+        overlayDialog(
+            AlertDialog.Builder(dialogTheme).setTitle(name)
+                .setItems(arrayOf("이름 바꾸기", "복사해서 하나 더 만들기", "공유하기", "삭제")) { _, i ->
+                    when (i) {
+                        0 -> showRenameDialog(name, refresh)
+                        1 -> {
+                            val to = Store.copyMacro(this, name)
+                            Toast.makeText(this, if (to != null) "'$to' 만들었습니다" else "복사하지 못했습니다", Toast.LENGTH_SHORT).show()
+                            refresh()
+                        }
+                        2 -> exportMacro(name)
+                        3 -> confirmDeleteMacro(name, refresh)
+                    }
+                }
+        ).show()
+    }
+
+    private fun showRenameDialog(name: String, refresh: () -> Unit) {
+        val c = dialogTheme
+        val input = Ui.field(EditText(c)).apply { setSingleLine(); setText(name); setSelection(name.length) }
+        val box = Ui.column(c).apply {
+            addView(input, Ui.wide(dp(6)))
+            addView(Ui.hint(c, "이 매크로를 쓰는 예약과 타이머 자동 설정도 새 이름으로 함께 바뀝니다."))
         }
-        val code = Store.exportAllMacrosCode(this)
-        if (code == null) {
-            Toast.makeText(this, "내보내지 못했습니다", Toast.LENGTH_SHORT).show()
-            return
+        showForm("이름 바꾸기", box, save = "바꾸기") {
+            val to = input.text.toString().trim()
+            when {
+                to.isEmpty() -> "이름을 입력하세요"
+                to != name && to in Store.macroNames(this) -> "'$to'은(는) 이미 있는 이름입니다"
+                !Store.renameMacro(this, name, to, config) -> "이름을 바꾸지 못했습니다"
+                else -> { updateInfo(); updateScheduleView(); refresh(); null }
+            }
         }
-        shareCodeDialog("모든 매크로 공유 (${names.size}개)", code)
     }
 
     /** 매크로를 공유 코드로 만들어 복사/공유한다. */
@@ -1813,7 +2046,8 @@ class ClickService : AccessibilityService() {
             setSelectAllOnFocus(true)
             isSingleLine = false
             textSize = 11f
-            setTextColor(Color.LTGRAY)
+            maxLines = 5
+            setTextColor(Ui.SUB)
         }
         val box = LinearLayout(theme).apply {
             orientation = LinearLayout.VERTICAL
@@ -1829,7 +2063,7 @@ class ClickService : AccessibilityService() {
                 .setView(ScrollView(theme).apply { addView(box) })
                 .setPositiveButton("복사") { _, _ ->
                     val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("오토클리커 매크로", code))
+                    cm.setPrimaryClip(ClipData.newPlainText("몬워클리커 매크로", code))
                     Toast.makeText(this, "코드를 복사했습니다", Toast.LENGTH_SHORT).show()
                 }
                 .setNeutralButton("번호 받기") { _, _ -> uploadForNumber(code) }
@@ -2051,10 +2285,12 @@ class ClickService : AccessibilityService() {
         ).show()
     }
 
-    private fun confirmDeleteMacro(name: String) {
+    private fun confirmDeleteMacro(name: String, refresh: () -> Unit) {
+        val used = config.sessions.any { it.macro == name } || Store.loadAuto(this).usesMacro(name)
         overlayDialog(
             AlertDialog.Builder(dialogTheme)
                 .setTitle("'$name' 삭제할까요?")
+                .setMessage(if (used) "이 매크로를 쓰는 예약이나 타이머 자동 설정이 있습니다. 삭제하면 그 부분은 실행되지 않습니다." else "삭제하면 되돌릴 수 없습니다.")
                 .setPositiveButton("삭제") { _, _ ->
                     Store.deleteMacro(this, name)
                     if (config.currentMacro == name) {
@@ -2063,6 +2299,7 @@ class ClickService : AccessibilityService() {
                         updateInfo()
                     }
                     Toast.makeText(this, "'$name' 삭제했습니다", Toast.LENGTH_SHORT).show()
+                    refresh()
                 }
                 .setNegativeButton("취소", null)
         ).show()
@@ -2140,7 +2377,7 @@ class ClickService : AccessibilityService() {
         diagLines.clear()
     }
 
-    private fun start() {
+    private fun start(plan: RunPlan? = null) {
         // 승인되지 않은 기기는 실행을 막는다 (공유 대상만 사용)
         if (!License.isApproved(this)) {
             showLicenseBlock()
@@ -2148,52 +2385,34 @@ class ClickService : AccessibilityService() {
             refreshLicense { if (License.isApproved(this)) Toast.makeText(this, "승인되었습니다. ▶를 다시 누르세요", Toast.LENGTH_LONG).show() }
             return
         }
-        // 순서 정하기 모드가 켜진 채 실행하면, 지금까지 누른 순서를 먼저 적용하고 모드를 끈다
-        if (resequencing) {
-            resequencing = false
-            applyResequence()
-            seqBtn?.text = buttonText("🔢", "순서")
-        }
+        if (plan == null && Store.loadAuto(this).enabled) { startAuto(test = false); return }
         // 현재 매크로에 포인트가 없어도, 예약 세션이 저장된 다른 매크로를 불러오게 돼 있으면 실행할 수 있다
         // (매크로 목록 읽기는 느릴 수 있어 포인트가 없을 때만 확인한다)
-        if (config.points.isEmpty() && Store.macroNames(this).let { saved -> config.sessions.none { it.macro in saved } }) {
+        val sessions = plan?.sessions ?: config.sessions
+        if (config.points.isEmpty() && Store.macroNames(this).let { saved -> sessions.none { it.macro in saved } }) {
             Toast.makeText(this, "＋ 버튼으로 터치할 위치를 먼저 추가하거나, 예약에 저장된 매크로를 지정하세요", Toast.LENGTH_SHORT).show()
             return
         }
-        running = true
-        tickErrorLogged = false
-        watchdogFires = 0
-        dispatchFailSince = 0L
-        prevHighlight = -1
-        runStartedAt = SystemClock.uptimeMillis()
-        lastBreatheAt = runStartedAt
-        sentCount = 0; doneCount = 0; cancelCount = 0; consecCancel = 0; lastDoneAt = 0L
-        lastStopReason = "버튼/기타"
-        hbCount = 0; lastHbCancel = 0L
-        Store.markRunning(this, true); Store.setLastAlive(this)
-        runLog("▶ 시작 (포인트 ${config.points.size}개, 최고속도=${config.maxSpeed})")
-        handler.removeCallbacks(heartbeat); handler.postDelayed(heartbeat, HEARTBEAT_MS)
-        startPingThread()
-        playBtn.text = buttonText("■", "정지")
-        setKeepScreenOn(true) // 화면이 꺼지면 자동 터치가 멈추므로 실행(과 대기) 중에는 켜 둔다
-        if (config.sessions.isNotEmpty() || config.startDelaySec > 0) {
-            showRunNotification()
-            setMarkersTouchable(false)
-            acquireWakeLock(bright = false)
-            setScreenDimHint(true)
-        } else {
-            // 바로 시작: 첫 클릭이 늦어지지 않게 알림은 클릭이 시작된 뒤에 띄운다 (마커·화면 켜짐은 beginRun 이 처리)
-            handler.postDelayed({ if (running) showRunNotification() }, 300)
-        }
-        runBaseAt = SystemClock.uptimeMillis()
-        if (config.sessions.isNotEmpty()) {
+        val waiting = sessions.isNotEmpty() || config.startDelaySec > 0
+        enterRunning("포인트 ${config.points.size}개", waiting)
+        planResumes = plan?.resumes ?: 0
+        if (sessions.isNotEmpty()) {
             // 예약 세션 모드: 각 세션의 '절대 시각'(▶ 기준)에 그 매크로를 실행한다.
             // 다음 세션 시각이 되면 앞 매크로가 실행 중이라도 끊고(선점) 바로 그 매크로로 바꾼다.
+            // '앞 예약이 끝나면' 예약은 앞 예약이 끝날 때 시각이 정해진다 (그 전에는 MAX).
             baseConfig = config
-            scheduleSessions = config.sessions.toList()
-            sessionFireAt = LongArray(scheduleSessions.size) { runBaseAt + scheduleSessions[it].startSec * 1000L }
-            sessionIdx = -1
+            scheduleSessions = sessions.map { it.copy() }
+            val wall = System.currentTimeMillis()
+            sessionFireAt = LongArray(scheduleSessions.size) { i ->
+                if (plan != null) (if (plan.fireAt[i] == 0L) Long.MAX_VALUE else runBaseAt + (plan.fireAt[i] - wall))
+                else if (scheduleSessions[i].afterPrev && i > 0) Long.MAX_VALUE
+                else runBaseAt + scheduleSessions[i].startSec * 1000L
+            }
+            sessionDone = plan?.doneIdx ?: -1
+            sessionIdx = sessionDone
+            if (sessionDone >= 0) startAt = nextFireAfter(sessionDone)
             advanceSession()
+            persistPlan()
             if (startAt > 0L) scheduleKeepAlive() // 첫 세션을 기다리는 동안에도 유지 탭을 보낸다
             scheduleSessionTick()
         } else if (config.startDelaySec > 0) {
@@ -2209,10 +2428,63 @@ class ClickService : AccessibilityService() {
         }
     }
 
+    /** 실행 상태로 들어간다 (일반·예약·타이머 자동 공통). waiting: 바로 클릭하지 않고 기다리는 구간이 있는가 */
+    private fun enterRunning(what: String, waiting: Boolean) {
+        running = true
+        tickErrorLogged = false
+        watchdogFires = 0
+        dispatchFailSince = 0L
+        prevHighlight = -1
+        runStartedAt = SystemClock.uptimeMillis()
+        lastBreatheAt = runStartedAt
+        sentCount = 0; doneCount = 0; cancelCount = 0; consecCancel = 0; lastDoneAt = 0L
+        lastStopReason = "버튼/기타"
+        hbCount = 0; lastHbCancel = 0L
+        Store.markRunning(this, true); Store.setLastAlive(this)
+        runLog("▶ 시작 ($what, 최고속도=${config.maxSpeed}${if (waiting) ", 예약 대기 포함" else ""})")
+        handler.removeCallbacks(heartbeat); handler.postDelayed(heartbeat, HEARTBEAT_MS)
+        startPingThread()
+        setBtn(playBtn, R.drawable.ic_stop, "정지")
+        playBtn.background = playBackground(true)
+        setKeepScreenOn(true) // 화면이 꺼지면 자동 터치가 멈추므로 실행(과 대기) 중에는 켜 둔다
+        if (waiting) {
+            showRunNotification()
+            setMarkersTouchable(false)
+            acquireWakeLock(bright = false)
+            setScreenDimHint(true)
+        } else {
+            // 바로 시작: 첫 클릭이 늦어지지 않게 알림은 클릭이 시작된 뒤에 띄운다 (마커·화면 켜짐은 beginRun 이 처리)
+            handler.postDelayed({ if (running) showRunNotification() }, 300)
+        }
+        runBaseAt = SystemClock.uptimeMillis()
+    }
+
+    /** idx 뒤에 있는 예약 중 가장 먼저 시작할 시각 (정해진 것만), 없으면 0 */
+    private fun nextFireAfter(idx: Int): Long =
+        sessionFireAt.filterIndexed { i, t -> i > idx && t != Long.MAX_VALUE }.minOrNull() ?: 0L
+
+    /** 지금 돌던 매크로를 끝낸다. 남은 콜백·워치독이 대기 중에 다시 클릭하지 않게 무효화한다. */
+    private fun endCurrentRun() {
+        runEpoch++
+        watchdogRunnable?.let { handler.removeCallbacks(it) }
+        runEndAt = 0L
+        removeTouchCatchers()
+    }
+
+    /** 본 설정으로 돌아가 가만히 기다리는 상태로 만든다. */
+    private fun waitUntil(at: Long) {
+        startAt = at
+        baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
+        acquireWakeLock(bright = false)
+        setScreenDimHint(true)
+        handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
+        updateInfo()
+    }
+
     /** 다음 점검까지 1초. 그 전에 시작할 세션이 있으면 그 시각에 맞춰 늦지 않게 깨어난다. */
     private fun nextSessionTickDelay(): Long {
         val now = SystemClock.uptimeMillis()
-        val next = sessionFireAt.firstOrNull { it > now } ?: return 1000L
+        val next = sessionFireAt.filter { it > now }.minOrNull() ?: return 1000L
         return (next - now).coerceIn(1L, 1000L)
     }
 
@@ -2243,22 +2515,15 @@ class ClickService : AccessibilityService() {
         for (i in scheduleSessions.indices) if (sessionFireAt[i] <= now) target = i
         if (target == -1) {
             // 첫 세션 전: 본 매크로를 보여주며 대기 (매 틱 카운트다운 갱신)
-            if (sessionIdx != -1) { // 방금 유휴로 전환
-                removeTouchCatchers()
-                acquireWakeLock(bright = false)
-                setScreenDimHint(true)
-                handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
-            }
-            sessionIdx = -1
-            startAt = sessionFireAt.firstOrNull() ?: 0L
-            baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
+            startAt = nextFireAfter(-1)
             updateInfo()
             return
         }
-        if (target == sessionIdx) {
+        if (target <= sessionIdx) {
             if (startAt > 0) updateInfo() // 유휴 대기(반복을 일찍 끝냄) 중 카운트다운 갱신
             return
         }
+        for (i in maxOf(sessionIdx, sessionDone) + 1 until target) runLog("세션${i + 1} 건너뜀 (다음 예약 시각이 먼저 됨)")
         // 새 세션 시각 도달 → (실행 중이면 선점하고) 그 매크로를 실행
         sessionIdx = target
         startAt = 0L
@@ -2268,48 +2533,57 @@ class ClickService : AccessibilityService() {
         // 세션 시작 알림은 진단(동작 진단)일 때만. 평소엔 아무 창도 띄우지 않는다(속도/방해 최소화).
         diag("세션${target + 1} 시작: $name (${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
         runLog("세션${target + 1} 시작: $name (포인트 ${config.points.size}개, ${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
+        persistPlan()
         beginRun()
     }
 
     /** 세션이 지정한 매크로를 config에 올린다 (빈 이름이거나 없으면 본 매크로). */
     private fun applySessionMacro(s: RunSession) {
-        val base = baseConfig ?: config
-        if (s.macro.isNotEmpty()) {
-            val c = Store.load(this)
-            if (Store.applyMacro(this, s.macro, c)) {
-                c.sessions.clear() // 세션 안의 매크로가 또 예약을 돌리지 않게
-                c.endMacro = ""
-                c.startDelaySec = 0
+        if (s.macro.isEmpty()) {
+            config = baseConfig ?: config
+        } else {
+            val c = loadRunMacro(s.macro)
+            if (c != null) {
                 config = c
             } else {
                 runLog("⚠ 예약 매크로 '${s.macro}'이(가) 없어 현재 매크로로 대신 실행")
                 Toast.makeText(this, "예약 매크로 '${s.macro}'을(를) 찾을 수 없어 현재 매크로를 실행합니다", Toast.LENGTH_LONG).show()
-                config = base
+                config = baseConfig ?: config
             }
-        } else {
-            config = base
         }
         rebuildMarkers()
     }
 
+    /** 저장된 매크로를 실행용으로 읽는다 (그 안의 예약·시작 대기는 무시). 없으면 null. */
+    private fun loadRunMacro(name: String): Config? {
+        val c = Store.load(this)
+        if (!Store.applyMacro(this, name, c)) return null
+        c.sessions.clear()
+        c.endMacro = ""
+        c.startDelaySec = 0
+        return c
+    }
+
     /** 한 번의 실행(일반 또는 예약 세션 하나)이 끝났을 때. 세션이 남았으면 다음으로, 아니면 정지. */
     private fun onRunDone(message: String) {
-        if (scheduleSessions.isNotEmpty()) {
+        if (autoPhase != AutoPhase.NONE) {
+            endCurrentRun()
+            autoPhaseDone()
+        } else if (scheduleSessions.isNotEmpty()) {
             // 이 세션 매크로가 자기 반복을 다 마쳤다.
             // 뒤에 세션이 더 있으면 그 시각까지 유휴 대기(틱이 선점 실행), 마지막이면 종료한다.
+            sessionDone = sessionIdx
+            planResumes = 0
             if (sessionIdx in 0 until scheduleSessions.size - 1) {
-                // 끝난 매크로의 남은 콜백·워치독을 무효화한다. 그러지 않으면 대기 중에 워치독이
-                // '콜백 유실'로 오해해 계속 클릭하거나, 포인트 수가 다르면 앱이 죽는다.
-                runEpoch++
-                watchdogRunnable?.let { handler.removeCallbacks(it) }
-                runEndAt = 0L
-                startAt = sessionFireAt[sessionIdx + 1]
-                removeTouchCatchers()
-                baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
-                acquireWakeLock(bright = false)
-                setScreenDimHint(true)
-                handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
-                updateInfo()
+                endCurrentRun()
+                val now = SystemClock.uptimeMillis()
+                val n = sessionIdx + 1
+                if (scheduleSessions[n].afterPrev && sessionFireAt[n] == Long.MAX_VALUE) {
+                    sessionFireAt[n] = now + scheduleSessions[n].startSec * 1000L
+                }
+                persistPlan()
+                val next = nextFireAfter(sessionIdx)
+                if (next <= now) advanceSession() else waitUntil(next)
             } else {
                 baseConfig?.let { config = it; rebuildMarkers() }
                 finishOrEndMacro(message)
@@ -2317,6 +2591,202 @@ class ClickService : AccessibilityService() {
         } else {
             finishOrEndMacro(message)
         }
+    }
+
+    // ------------------------------------------------------------- 타이머 자동 세팅
+    /** 이동 → 타이머 읽기 → 복귀 → 대기 → 본 매크로 → 처음부터. test 면 읽기까지만 하고 결과를 보여준다. */
+    private fun startAuto(test: Boolean, resumes: Int = 0) {
+        if (running) return
+        val a = Store.loadAuto(this)
+        val names = Store.macroNames(this)
+        val missing = listOf(a.goMacro, a.backMacro, a.idleMacro, a.mainMacro).filter { it.isNotEmpty() && it !in names }
+        val problem = when {
+            !a.hasRegion -> "⏰ 예약 → 타이머 자동에서 '타이머 위치'를 먼저 지정하세요"
+            !test && a.mainMacro.isEmpty() -> "⏰ 예약 → 타이머 자동에서 '시간이 되면 실행할 매크로'를 고르세요"
+            missing.isNotEmpty() -> "저장된 매크로 '${missing[0]}'이(가) 없습니다. 타이머 자동 설정을 확인하세요"
+            else -> null
+        }
+        if (problem != null) { Toast.makeText(this, problem, Toast.LENGTH_LONG).show(); return }
+        CapturePermissionActivity.ensure(this) {
+            if (running || panel == null) return@ensure
+            auto = a
+            autoTest = test
+            autoTries = 0
+            autoFireAt = 0L
+            enterRunning(if (test) "타이머 읽기 시험" else "타이머 자동", waiting = true)
+            planResumes = resumes
+            baseConfig = config
+            // 죽었다가 이어하는 경우 어느 화면인지 모르므로 복귀부터 한다
+            if (resumes > 0) autoRestart() else autoGo()
+            persistPlan()
+        }
+    }
+
+    private fun enterPhase(p: AutoPhase): Int {
+        autoPhase = p
+        startAt = 0L
+        handler.removeCallbacks(keepAliveRunnable)
+        updateInfo()
+        return ++autoGen
+    }
+
+    /** 단계 매크로를 실행한다. 이동·복귀는 끝나야 다음으로 넘어가므로 무한 반복이면 1회로 본다. */
+    private fun autoRunMacro(phase: AutoPhase, name: String, repeats: Int?) {
+        val c = loadRunMacro(name)
+        if (c == null) { autoStop("매크로 '$name'을(를) 불러오지 못해 정지했습니다"); return }
+        enterPhase(phase)
+        config = c
+        rebuildMarkers()
+        activeRepeat = repeats ?: c.repeat.coerceAtLeast(1)
+        runLog("⏲ ${phase.label}: $name (${if (activeRepeat == 0) "무한" else "${activeRepeat}회"})")
+        beginRun()
+    }
+
+    private fun autoGo() {
+        if (auto.goMacro.isEmpty()) autoRead() else autoRunMacro(AutoPhase.GO, auto.goMacro, null)
+    }
+
+    /** 원래 화면으로 돌아간 다음 처음부터 다시 한다. */
+    private fun autoRestart() {
+        autoBackToIdle = false
+        if (auto.backMacro.isEmpty()) autoGo() else autoRunMacro(AutoPhase.BACK, auto.backMacro, null)
+    }
+
+    private fun autoPhaseDone() {
+        when (autoPhase) {
+            AutoPhase.GO -> autoRead()
+            AutoPhase.BACK -> if (autoBackToIdle) autoIdle() else autoGo()
+            AutoPhase.IDLE -> waitUntil(autoFireAt) // 대기 중 매크로가 시간 제한 등으로 먼저 끝남
+            AutoPhase.MAIN -> {
+                planResumes = 0
+                persistPlan()
+                if (auto.loop) autoRestart() else autoStop("본 매크로까지 마쳤습니다")
+            }
+            else -> Unit
+        }
+    }
+
+    private fun autoStop(msg: String) {
+        lastStopReason = msg
+        stop()
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    /** 화면이 뜨기를 기다렸다가 타이머를 여러 번 읽어, 제대로 줄어드는 값일 때만 받아들인다. */
+    private fun autoRead() {
+        val gen = enterPhase(AutoPhase.READ)
+        val tracker = TimerTracker()
+        var lastText = ""
+        val deadline = SystemClock.uptimeMillis() + auto.settleMs + AUTO_READ_TIMEOUT_MS
+        fun again() {
+            val began = SystemClock.uptimeMillis()
+            readTimer(auto) { at, text, reading, bmp ->
+                bmp?.recycle()
+                if (!running || gen != autoGen) return@readTimer
+                if (text.isNotEmpty()) lastText = text
+                val end = reading?.let { tracker.add(at, it) }
+                when {
+                    reading != null && end != null -> autoGotTimer(end, reading, text)
+                    SystemClock.uptimeMillis() > deadline -> autoReadFailed(lastText)
+                    else -> handler.postDelayed({ if (running && gen == autoGen) again() }, (1200 - (SystemClock.uptimeMillis() - began)).coerceAtLeast(50))
+                }
+            }
+        }
+        handler.postDelayed({ if (running && gen == autoGen) again() }, auto.settleMs.toLong())
+    }
+
+    private fun autoGotTimer(end: Long, r: TimerReading, text: String) {
+        val left = (end - SystemClock.uptimeMillis()).coerceAtLeast(0) / 1000
+        runLog("⏲ 타이머 읽음: \"${text.take(40)}\" → ${Ui.hms(left)} 남음${if (r.hasSeconds) "" else " (분 단위)"}")
+        autoTries = 0
+        if (autoTest) { autoStop("읽기 성공: ${Ui.hms(left)} 남음"); return }
+        autoFireAt = end + auto.offsetMs
+        Toast.makeText(this, "타이머 ${Ui.hms(left)} → '${auto.mainMacro}' 예약", Toast.LENGTH_SHORT).show()
+        autoBackToIdle = true
+        if (auto.backMacro.isEmpty()) autoIdle() else autoRunMacro(AutoPhase.BACK, auto.backMacro, null)
+    }
+
+    private fun autoReadFailed(text: String) {
+        autoTries++
+        runLog("⏲ 타이머를 읽지 못함 (${autoTries}번째, 보인 글자: \"${text.take(60)}\")")
+        when {
+            autoTest -> autoStop("읽지 못했습니다. 보인 글자: ${text.take(40).ifEmpty { "없음" }}")
+            autoTries > auto.retries -> {
+                autoStop("타이머를 ${autoTries}번 읽지 못해 정지했습니다")
+                AutoEnable.notifyEnable(this, "타이머를 ${autoTries}번 읽지 못해 정지했습니다", toSettings = false)
+            }
+            else -> autoRestart()
+        }
+    }
+
+    /** 본 매크로 시각까지 기다린다 (대기 중 매크로가 있으면 돌리면서). */
+    private fun autoIdle() {
+        val now = SystemClock.uptimeMillis()
+        if (autoFireAt <= now) { autoMain(); return }
+        if (auto.idleMacro.isNotEmpty()) autoRunMacro(AutoPhase.IDLE, auto.idleMacro, 0)
+        else { enterPhase(AutoPhase.IDLE); waitUntil(autoFireAt) }
+        if (!running) return
+        val gen = autoGen
+        fun tick() {
+            if (!running || gen != autoGen) return
+            val rest = autoFireAt - SystemClock.uptimeMillis()
+            if (rest <= 0) { autoMain(); return }
+            updateInfo()
+            handler.postDelayed({ tick() }, minOf(rest, 1000L))
+        }
+        tick()
+    }
+
+    private fun autoMain() {
+        autoFireAt = 0L
+        endCurrentRun()
+        autoRunMacro(AutoPhase.MAIN, auto.mainMacro, auto.mainRepeats)
+    }
+
+    /** 타이머 자리를 한 번 캡처해 읽는다. 캡처하는 동안 우리 앱의 표시(원·패널 등)는 잠깐 숨긴다. */
+    private fun readTimer(a: AutoTimer, done: (at: Long, text: String, reading: TimerReading?, bmp: android.graphics.Bitmap?) -> Unit) {
+        refreshScreenSize()
+        val region = a.regionFor(screenW, screenH)
+        if (region == null) { uiHandler.post { done(SystemClock.uptimeMillis(), "(화면 방향이 위치를 지정할 때와 다름)", null, null) }; return }
+        hideForCapture(region)
+        uiHandler.postDelayed({
+            val at = SystemClock.uptimeMillis()
+            ScreenReader.capture(this, region) { bmp ->
+                showAfterCapture()
+                if (bmp == null) done(at, "(화면 캡처 실패)", null, null)
+                else ScreenReader.read(bmp, a.twoIsHourMinute) { text, r -> done(at, text, r, bmp) }
+            }
+        }, 120)
+    }
+
+    /** 시스템 창(화면 캡처 허용)이 떠 있는 동안 우리 표시를 모두 숨긴다. */
+    fun setOverlaysHidden(hidden: Boolean) {
+        if (hidden) {
+            panel?.visibility = View.GONE
+            (markers.map { it.view } + previewMarkers + listOfNotNull(scheduleView)).forEach { it.visibility = View.GONE }
+        } else if (recorder == null && regionPicker == null) {
+            panel?.visibility = View.VISIBLE
+            applyMarkerVisibility()
+        }
+    }
+
+    private fun hideForCapture(region: Rect) {
+        (markers.map { it.view } + previewMarkers + listOfNotNull(scheduleView, memView, diagView)).forEach {
+            if (it.visibility == View.VISIBLE) it.visibility = View.INVISIBLE
+        }
+        regionPicker?.setHidden(true)
+        panel?.let { v ->
+            val r = Rect(panelParams.x, panelParams.y, panelParams.x + v.width, panelParams.y + v.height)
+            if (Rect.intersects(r, region)) v.visibility = View.INVISIBLE
+        }
+    }
+
+    private fun showAfterCapture() {
+        regionPicker?.let { it.setHidden(false); return } // 위치 지정 중에는 패널·마커를 계속 숨겨 둔다
+        panel?.visibility = View.VISIBLE
+        memView?.visibility = View.VISIBLE
+        diagView?.visibility = View.VISIBLE
+        applyMarkerVisibility()
     }
 
     /** 본 매크로가 끝났을 때: 종료 매크로가 있으면 한 번 더 실행하고, 없으면 정지한다. */
@@ -2499,6 +2969,8 @@ class ClickService : AccessibilityService() {
 
     @Suppress("DEPRECATION")
     private fun acquireWakeLock(bright: Boolean) {
+        @Suppress("NAME_SHADOWING")
+        val bright = bright || !(baseConfig ?: config).dimWhileWaiting
         if (wakeLock?.isHeld == true && wakeLockBright == bright) return
         releaseWakeLock()
         wakeLockBright = bright
@@ -2513,7 +2985,7 @@ class ClickService : AccessibilityService() {
     /** 대기 중에는 화면을 어둡게 유지해 열·번인을 줄인다. */
     private fun setScreenDimHint(dim: Boolean) {
         val view = panel ?: return
-        val level = if (dim) 0.05f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        val level = if (dim && (baseConfig ?: config).dimWhileWaiting) 0.05f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         if (panelParams.screenBrightness == level) return
         panelParams.screenBrightness = level
         wm.updateViewLayout(view, panelParams)
@@ -2525,11 +2997,14 @@ class ClickService : AccessibilityService() {
     }
 
     /** 실행 중 '정지' 버튼이 있는 알림을 띄운다 (원격 조종 등 화면 버튼을 못 누를 때 대비). */
-    private fun showRunNotification() {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
+    private fun buildRunNotification(
+        title: String = "몬워클리커 실행 중",
+        text: String = "알림의 '정지'를 누르면 멈춥니다",
+    ): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
-                NotificationChannel(NOTIF_CHANNEL, "오토 클리커", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(NOTIF_CHANNEL, "몬워클리커", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val flags = if (Build.VERSION.SDK_INT >= 31)
@@ -2542,13 +3017,19 @@ class ClickService : AccessibilityService() {
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, NOTIF_CHANNEL)
         else @Suppress("DEPRECATION") Notification.Builder(this)
         val n = builder
-            .setSmallIcon(android.R.drawable.ic_media_pause)
-            .setContentTitle("오토 클리커 실행 중")
-            .setContentText("알림의 '정지'를 누르면 멈춥니다")
+            .setSmallIcon(R.drawable.ic_play)
+            .setContentTitle(title)
+            .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openPi)
             .addAction(Notification.Action.Builder(null, "정지", stopPi).build())
             .build()
+        return n
+    }
+
+    private fun showRunNotification() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val n = buildRunNotification()
         // 실행·예약 대기 중에는 포그라운드 서비스로 올려 제조사 절전(OPPO 등)이 오래 대기하는 앱을 죽이지 못하게 한다.
         // (안드로이드 10+ 는 포그라운드 유형 선언이 필요해 기존처럼 일반 알림만 쓴다)
         if (Build.VERSION.SDK_INT < 29) {
@@ -2608,7 +3089,12 @@ class ClickService : AccessibilityService() {
         if (!running) return
         runLog("■ 정지: $lastStopReason (실행 ${(SystemClock.uptimeMillis() - runStartedAt) / 60_000}분, 보냄=$sentCount 완료=$doneCount 취소=$cancelCount)")
         Store.markRunning(this, false)
+        Store.clearPlan(this)
         running = false
+        autoPhase = AutoPhase.NONE
+        autoGen++
+        autoFireAt = 0L
+        sessionDone = -1
         removeDiag() // 정지하면 진단 상자도 없앤다
         hideRunNotification()
         handler.removeCallbacksAndMessages(null)
@@ -2636,7 +3122,10 @@ class ClickService : AccessibilityService() {
         sessionFireAt = LongArray(0)
         runEpoch++ // 남아있는 배치 콜백을 모두 무효화
         stoppedAt = SystemClock.uptimeMillis()
-        if (::playBtn.isInitialized) playBtn.text = buttonText("▶", "시작")
+        if (::playBtn.isInitialized) {
+            setBtn(playBtn, R.drawable.ic_play, "시작")
+            playBtn.background = playBackground(false)
+        }
         markers.forEachIndexed { k, m -> m.view.background = markerBackground(false, isScheduled(k), config.points.getOrNull(k)?.ending == true) }
         // 이미 보낸 터치가 끝날 때까지 기다렸다가 마커를 다시 만질 수 있게 한다
         handler.postDelayed({ if (!running) setMarkersTouchable(true) }, STOP_GRACE_MS)
@@ -2766,45 +3255,22 @@ class ClickService : AccessibilityService() {
         timerNext[i] = if (next < timerEnd[i]) next else Long.MAX_VALUE
     }
 
-    /**
-     * 이번 바퀴에 실행할 포인트들을 그룹·확률을 반영해 펼친다.
-     * 그룹 머리는 확률로 실행 여부를 정하고, 실행되면 묶음 전체를 groupRepeat번 반복한다.
-     * 일반 포인트는 확률로 터치 여부를 정하되 시간은 그대로 흐르도록 목록에는 남긴다.
-     */
-    /** mainIdx(또는 종결 목록)로부터 cycleSteps/cycleGroups 를 다시 만든다. */
+    /** 한 바퀴의 실행 순서를 정한다. from: 이번에 실행할 포인트 번호들 (기본 순서 또는 종결 목록). */
     private fun setCycle(from: List<Int>) {
-        val steps = mutableListOf<Pair<Int, Boolean>>()
-        val groups = mutableListOf<Int>()
-        var i = 0
-        var gid = 0 // 그룹을 만날 때마다 증가시켜 각 묶음에 고유 번호를 준다
-        while (i < from.size) {
-            val headPi = from[i]
-            val head = config.points[headPi]
-            val size = head.groupSize.coerceAtLeast(1)
-            val groupRep = head.groupRepeat.coerceAtLeast(1)
-            // 포인트를 2개 이상 묶었거나(size>1), 한 포인트라도 묶음 반복이 2 이상이면 묶음으로 본다
-            if (size > 1 || groupRep > 1) {
-                // 화면의 묶음 번호(머리 번호부터 size개)와 같게 고른다. 묶음 안에 예약·종결 포인트가 있으면
-                // 그것만 빠지고, 묶음 밖의 다음 포인트를 대신 끌어오지 않는다.
-                val block = from.subList(i, from.size).takeWhile { it < headPi + size }
-                gid++
-                // 묶음을 groupRep번 반복한다. 머리를 포함한 각 포인트는 자기 확률로 터치 여부를 따로 정한다.
-                repeat(groupRep) {
-                    block.forEach { pi ->
-                        val c = config.points[pi].chance
-                        steps.add(pi to (c >= 100 || Random.nextInt(100) < c))
-                        groups.add(gid)
-                    }
-                }
-                i += block.size
-            } else {
-                steps.add(headPi to (head.chance >= 100 || Random.nextInt(100) < head.chance))
-                groups.add(0) // 그룹이 아닌 단독 포인트
-                i++
-            }
+        val spans = Loops.spans(config.points)
+        // 종결 패스에서는 종결 포인트에서 시작한 구간만 적용한다 (기본 순서의 반복이 종결 동작까지 되풀이하지 않게)
+        order = RunOrder(from, if (endingPass) spans.filter { config.points[it.from].ending } else spans)
+        rolledIndex = -1
+    }
+
+    /** 지금 단계를 확률에 따라 실제로 누를지. 같은 단계에서는 처음 정한 값을 지킨다. */
+    private fun rollStep(pi: Int): Boolean {
+        if (rolledIndex != index) {
+            rolledIndex = index
+            val c = config.points[pi].chance
+            rolledTap = c >= 100 || Random.nextInt(100) < c
         }
-        cycleSteps = steps
-        cycleGroups = groups
+        return rolledTap
     }
 
     /** 전체 반복이 끝났을 때. 종결 포인트가 있으면 종결 패스를 시작하고 false, 끝이면 true. */
@@ -2815,7 +3281,7 @@ class ClickService : AccessibilityService() {
             index = 0
             tapRepeat = 0
             pointStartAt = 0L
-            return cycleSteps.isEmpty()
+            return order.size == 0
         }
         return true
     }
@@ -2883,7 +3349,7 @@ class ClickService : AccessibilityService() {
             // 예약 포인트를 마쳤지만 기본 순서의 남은 대기 시간이 있으면 묶음을 마치고 기다린다
             if (activeTimed < 0 && steps > 0 && mainResumeAt > now + t) break
             // 이번 바퀴에 실행할 게 하나도 없으면(그룹이 모두 건너뜀 등) 바퀴만 넘긴다
-            if (activeTimed < 0 && cycleSteps.isEmpty()) {
+            if (activeTimed < 0 && order.size == 0) {
                 cycle++
                 if (endingPass || activeRepeat in 1..cycle) {
                     if (reachedEnd()) { finished = true; break }
@@ -2891,16 +3357,16 @@ class ClickService : AccessibilityService() {
                 }
                 setCycle(mainIdx)
                 t += config.loopDelayMs
-                if (cycleSteps.isEmpty()) { t += 200L; break }
+                if (order.size == 0) { t += 200L; break }
                 continue
             }
             var breakAfter = false // 이번 동작을 넣은 뒤 묶음을 끊을지 (다른 위치로 넘어갈 때)
             val timed = activeTimed >= 0
-            val pi = if (timed) activeTimed else cycleSteps[index].first
+            val pi = if (timed) activeTimed else order.pointAt(index)
             val point0 = config.points[pi]
             // 그룹 경계에서 묶음을 끊는다: 한 그룹(과 그 반복)이 모두 끝난 뒤에야 다음 그룹이 시작되도록,
             // 이번 묶음에 담긴 그룹과 다른 그룹이 나오면 여기서 끊어 다음 묶음으로 넘긴다.
-            val stepGroup = if (timed) -1 else cycleGroups.getOrElse(index) { 0 }
+            val stepGroup = if (timed) -1 else order.groupAt(index)
             if (strokes > 0 && stepGroup != batchGroup) break
             if (strokes == 0) batchGroup = stepGroup
             // (다른 위치 탭을 별개 제스처로 나누는 처리는 아래 breakAfter 로 통일)
@@ -2935,9 +3401,9 @@ class ClickService : AccessibilityService() {
                     point.swipeMs.coerceIn(1L, GestureDescription.getMaxGestureDuration() - t)
                 }
             }
-            // 예약 포인트·시간반복 포인트는 매번 자기 확률로, 기본 순서는 정해진 값(cycleSteps)으로 터치 여부를 정한다.
+            // 예약 포인트·시간반복 포인트는 매번 자기 확률로, 기본 순서는 단계마다 한 번 정한 값으로 터치 여부를 정한다.
             val doTap = if (timed || point.repeatSec > 0) point.chance >= 100 || Random.nextInt(100) < point.chance
-                        else cycleSteps[index].second
+                        else rollStep(pi)
             if (doTap && point.action == Action.BACK) {
                 // 뒤로가기: 제스처가 아니라 전역 동작으로 수행한다. 단독 묶음으로 분리된다.
                 backThisBatch = true
@@ -2986,7 +3452,8 @@ class ClickService : AccessibilityService() {
                     tapRepeat = 0
                     pointStartAt = 0L
                     index++
-                    if (index >= cycleSteps.size) {
+                    rolledIndex = -1
+                    if (index >= order.size) {
                         index = 0
                         cycle++
                         if (endingPass || activeRepeat in 1..cycle) {
@@ -3001,7 +3468,7 @@ class ClickService : AccessibilityService() {
                     // (첫 터치가 화면을 바꾸면 시스템이 그 제스처를 취소하는데, 둘째 터치가 같은 제스처에
                     //  묶여 있으면 함께 취소돼 안 눌리던 문제를 막는다. 같은 위치 연타는 그대로 빠르게 유지.)
                     if (!finished && config.splitDistinctTaps) {
-                        val nextPi = cycleSteps.getOrNull(index)?.first
+                        val nextPi = (if (index < order.size) order.pointAt(index) else null)
                         if (nextPi != null) {
                             val cur = config.points[pi]
                             val nxt = config.points[nextPi]
@@ -3012,6 +3479,12 @@ class ClickService : AccessibilityService() {
                         }
                     }
                 }
+            }
+            // 다음 터치까지 간격이 충분하면 따로 보낸다. 한 제스처로 묶으면 첫 터치로 화면이 바뀔 때
+            // 뒤 터치까지 취소될 수 있는데, 간격이 길 때는 묶어도 빨라지지 않는다 (메뉴 이동 매크로에 중요)
+            if (!finished && gap >= 50) {
+                val nextPi = if (activeTimed >= 0) activeTimed else (if (index < order.size) order.pointAt(index) else null)
+                if (gap >= 300 || (nextPi != null && nextPi != pi)) breakAfter = true
             }
             t += duration + gap
             if (finished) break
@@ -3170,7 +3643,7 @@ class ClickService : AccessibilityService() {
         )
         lastStopReason = "접근성 연결 끊김(제스처 전송 3초 이상 실패)"
         stop()
-        AutoEnable.notifyEnable(this, "접근성 연결이 끊겨 정지했습니다. 눌러서 '오토 클리커'를 껐다 다시 켜세요")
+        AutoEnable.notifyEnable(this, "접근성 연결이 끊겨 정지했습니다. 눌러서 '몬워클리커'를 껐다 다시 켜세요")
         Toast.makeText(this, "접근성 연결이 끊겨 정지했습니다 (접근성에서 껐다 켜세요)", Toast.LENGTH_LONG).show()
     }
 }

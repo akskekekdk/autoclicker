@@ -1,27 +1,26 @@
 package com.uvm.autoclicker
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.text.InputType
 import android.view.Gravity
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.view.View
-import android.widget.RadioGroup
+import android.widget.CompoundButton
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 
-/** 설정 화면 (패널의 ⚙ 또는 접근성이 꺼져 있을 때): 권한 안내, 반복 설정, 포인트별 대기 시간 편집. UI는 코드로 구성. */
+/** 앱 화면: 홈(권한·패널·업데이트) · 실행 설정 · 매크로 공유 · 기록. UI는 코드로 구성. */
 class SettingsActivity : Activity() {
 
     companion object {
@@ -30,16 +29,18 @@ class SettingsActivity : Activity() {
         var instance: SettingsActivity? = null
     }
 
-    private lateinit var root: LinearLayout
+    /** 지금 카드를 붙이고 있는 탭 */
+    private lateinit var page: LinearLayout
+    private val pages = mutableListOf<View>()
+    private val tabViews = mutableListOf<TextView>()
+    private lateinit var saveBar: View
+
     private lateinit var statusText: TextView
-    private lateinit var panelBtn: Button
+    private lateinit var statusHint: TextView
+    private lateinit var accessBtn: TextView
+    private lateinit var panelBtn: TextView
     private lateinit var repeatEdit: EditText
     private lateinit var loopDelayEdit: EditText
-    private lateinit var sessionsBox: LinearLayout
-    private val sessionRows = mutableListOf<Triple<EditText, EditText, EditText>>() // 시, 분, 초
-    private val sessionRepeatEdits = mutableListOf<EditText>()
-    // 세션별 매크로 이름(패널 '예약'에서 지정). 설정 화면에선 보존만 한다.
-    private val sessionMacros = mutableListOf<String>()
     private lateinit var keepAliveEdit: EditText
     private lateinit var startHoursEdit: EditText
     private lateinit var startMinutesEdit: EditText
@@ -49,24 +50,26 @@ class SettingsActivity : Activity() {
     private lateinit var pointsBox: LinearLayout
 
     private lateinit var updateText: TextView
-    private lateinit var updateBtn: Button
+    private lateinit var updateBtn: TextView
     private var latest: Updater.Release? = null
     private var updating = false
 
     private var config = Config()
     private lateinit var defaultDelayEdit: EditText
-    private lateinit var stopModeGroup: RadioGroup
-    private lateinit var highlightCheck: CheckBox
-    private lateinit var maxSpeedCheck: CheckBox
-    private lateinit var swipeDebugCheck: CheckBox
-    private lateinit var showMemoryCheck: CheckBox
-    private lateinit var tapJitterCheck: CheckBox
-    private lateinit var splitTapsCheck: CheckBox
     private lateinit var tapDurationEdit: EditText
+    private lateinit var stopModeGroup: RadioGroup
+    private lateinit var highlightCheck: CompoundButton
+    private lateinit var maxSpeedCheck: CompoundButton
+    private lateinit var swipeDebugCheck: CompoundButton
+    private lateinit var showMemoryCheck: CompoundButton
+    private lateinit var tapJitterCheck: CompoundButton
+    private lateinit var splitTapsCheck: CompoundButton
+    private lateinit var dimCheck: CompoundButton
+    private lateinit var resumeCheck: CompoundButton
     private val delayEdits = mutableListOf<EditText>()
     private val tapsEdits = mutableListOf<EditText>()
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun dp(v: Int) = Ui.dp(this, v)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,221 +79,228 @@ class SettingsActivity : Activity() {
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(28))
-            setBackgroundColor(Color.parseColor("#EEF1F5"))
+        val body = FrameLayout(this)
+        val names = listOf("홈" to R.drawable.ic_home, "실행" to R.drawable.ic_tune, "공유" to R.drawable.ic_folder, "기록" to R.drawable.ic_list)
+        val builders = listOf(::buildHome, ::buildRun, ::buildShare, ::buildLog)
+        builders.forEach { build ->
+            page = Ui.column(this).apply {
+                setPadding(dp(16), dp(4), dp(16), dp(20))
+                isFocusableInTouchMode = true // 화면을 열자마자 입력칸이 잡혀 키보드가 뜨지 않게
+            }
+            build()
+            val scroll = ScrollView(this).apply { isFillViewport = true; addView(page) }
+            pages.add(scroll)
+            body.addView(scroll)
         }
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#EEF1F5"))
-            addView(root)
-        })
-
-        // 제목
-        root.addView(TextView(this).apply {
-            text = "오토 클리커 설정"
-            textSize = 22f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#1A237E"))
-            setPadding(dp(4), dp(4), 0, dp(12))
-        })
-
-        // 지난 오류(있으면) — 진단용. 접근성 켤 때 죽었던 오류를 여기서 읽어 보낼 수 있다.
-        Store.lastCrash(this)?.let { crash ->
-            card("⚠ 지난 오류 (개발자에게 복사해 보내주세요)").apply {
-                addView(TextView(this@SettingsActivity).apply {
-                    text = crash
-                    textSize = 11f
-                    setTextColor(Color.parseColor("#B71C1C"))
-                    setTextIsSelectable(true)
-                })
-                addView(button("오류 복사") {
-                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText("crash", crash))
-                    Toast.makeText(this@SettingsActivity, "오류를 복사했습니다", Toast.LENGTH_SHORT).show()
-                })
-                addView(button("오류 기록 지우기") {
-                    Store.clearCrash(this@SettingsActivity)
-                    Toast.makeText(this@SettingsActivity, "지웠습니다 (화면을 다시 열면 사라집니다)", Toast.LENGTH_SHORT).show()
-                })
+        saveBar = Ui.button(this, "설정 저장", 1) {
+            if (save()) Toast.makeText(this, "저장했습니다", Toast.LENGTH_SHORT).show()
+        }
+        val tabs = Ui.row(this).apply {
+            setBackgroundColor(android.graphics.Color.WHITE)
+            elevation = dp(8).toFloat()
+            names.forEachIndexed { i, (name, icon) ->
+                addView(Ui.text(this@SettingsActivity, name, 11.5f, Ui.SUB, true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(8), 0, dp(8))
+                    val d = getDrawable(icon)!!.mutate()
+                    d.setBounds(0, 0, dp(22), dp(22))
+                    setCompoundDrawables(null, d, null, null)
+                    compoundDrawablePadding = dp(2)
+                    background = Ui.ripple(null, 0f)
+                    setOnClickListener { showTab(i) }
+                    tabViews.add(this)
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             }
         }
+        setContentView(Ui.column(this).apply {
+            fitsSystemWindows = true
+            addView(Ui.row(this@SettingsActivity).apply {
+                setPadding(dp(18), dp(14), dp(18), dp(12))
+                addView(ImageView(this@SettingsActivity).apply { setImageResource(R.mipmap.ic_launcher) }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(10) })
+                addView(Ui.text(this@SettingsActivity, getString(R.string.app_name), 21f, Ui.INK, true), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(Ui.text(this@SettingsActivity, "v" + Updater.currentVersionCode(this@SettingsActivity), 13f, Ui.SUB, true))
+            })
+            addView(body, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(saveBar, Ui.wide().apply { setMargins(dp(16), dp(8), dp(16), dp(10)) })
+            addView(tabs, Ui.wide())
+        })
+        showTab(savedInstanceState?.getInt("tab") ?: 0)
+        checkUpdate()
+    }
 
-        // 앱 업데이트
-        card("앱 업데이트").apply {
+    private var tab = 0
+
+    private fun showTab(i: Int) {
+        tab = i
+        currentFocus?.let { v ->
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(v.windowToken, 0)
+            v.clearFocus()
+        }
+        pages.forEachIndexed { k, v -> v.visibility = if (k == i) View.VISIBLE else View.GONE }
+        tabViews.forEachIndexed { k, v ->
+            val color = if (k == i) Ui.ACCENT else Ui.SUB
+            v.setTextColor(color)
+            v.compoundDrawables[1]?.setTint(color)
+        }
+        saveBar.visibility = if (i == 1) View.VISIBLE else View.GONE
+        if (i == 3) fillLog()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("tab", tab)
+    }
+
+    private fun copy(label: String, s: String, msg: String) {
+        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label, s))
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun buildHome() {
+        card(null).apply {
+            statusText = Ui.text(this@SettingsActivity, "", 17f, Ui.INK, true)
+            addView(statusText)
+            statusHint = hint("")
+            addView(statusHint)
+            accessBtn = button("접근성 설정 열기", 1) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            addView(accessBtn, Ui.wide(dp(10)))
+            panelBtn = button("플로팅 패널 열기", 1) { togglePanel() }
+            addView(panelBtn, Ui.wide(dp(10)))
+        }
+        card("업데이트").apply {
             updateText = text("현재 버전 ${Updater.currentVersionName(this@SettingsActivity)}")
             addView(updateText)
             updateBtn = button("업데이트 확인") { onUpdateClicked() }
-            addView(updateBtn)
-            addView(button("브라우저로 받기 (최신 APK 바로 다운로드)") { Updater.openLatestApkInBrowser(this@SettingsActivity) })
+            addView(updateBtn, Ui.wide(dp(8)))
+            addView(button("브라우저로 받기") { Updater.openLatestApkInBrowser(this@SettingsActivity) }, Ui.wide(dp(8)))
         }
-
-        // 앱 승인 (공유 대상만 사용)
-        card("앱 승인").apply {
+        card("기기 승인").apply {
             val id = License.deviceId(this@SettingsActivity)
-            fun statusLabel() = if (License.isApproved(this@SettingsActivity)) "상태: 승인됨 ✓" else "상태: 미승인 (관리자 승인 필요)"
+            fun statusLabel() = if (License.isApproved(this@SettingsActivity)) "승인됨" else "미승인 (관리자 승인 필요)"
             val statusLine = text(statusLabel())
             addView(statusLine)
-            addView(text("기기 ID: $id"))
-            addView(button("기기 ID 복사") {
-                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("deviceId", id))
-                Toast.makeText(this@SettingsActivity, "기기 ID를 복사했습니다", Toast.LENGTH_SHORT).show()
-            })
-            addView(button("승인 다시 확인") {
-                Toast.makeText(this@SettingsActivity, "확인 중…", Toast.LENGTH_SHORT).show()
-                Thread {
-                    License.refresh(this@SettingsActivity)
-                    runOnUiThread {
-                        statusLine.text = statusLabel()
-                        Toast.makeText(this@SettingsActivity, if (License.isApproved(this@SettingsActivity)) "승인됨 ✓" else "아직 미승인", Toast.LENGTH_LONG).show()
-                    }
-                }.start()
-            })
-            addView(hint("이 '기기 ID'를 관리자에게 보내 승인받으면 사용할 수 있습니다. 승인 전에는 ▶ 시작이 막힙니다."))
-        }
-
-        // 매크로 공유 (설정 창에서 바로)
-        card("매크로 공유 · 포인트 복구").apply {
-            addView(button("📦 매크로 모두 내보내기") { exportAllMacros() })
-            addView(button("📥 매크로 가져오기") { showImportMacros() })
-            addView(hint("저장된 매크로 전체를 코드 하나로 묶어 보내고, 다른 기기에서 '가져오기'에 붙여넣으면 한 번에 들어옵니다. 해상도가 다른 기기에서 불러오면 좌표가 자동으로 비율 변환됩니다."))
-            addView(button("🎯 화면 밖 포인트 끌어오기") { rescuePoints() })
-            addView(hint("예전에 다른 해상도에서 만들어 화면 밖으로 나간(안 보이는) 포인트를 화면 안으로 끌어옵니다."))
-        }
-
-        // 접근성 권한
-        card("접근성 권한").apply {
-            statusText = text("").apply { setTypeface(typeface, Typeface.BOLD) }
-            addView(statusText)
-            addView(hint(
-                "화면을 대신 터치하려면 접근성 서비스를 켜야 합니다.\n" +
-                    "설정 → 접근성 → 설치된 앱 → '오토 클리커' → 사용.\n" +
-                    "※ 회색으로 막혀 있으면: 앱 정보 → ⋮ → '제한된 설정 허용' 후 다시 시도."
+            addView(hint("기기 ID: $id\n이 ID를 관리자에게 보내 승인받으면 사용할 수 있습니다."))
+            addView(buttons(
+                button("ID 복사") { copy("deviceId", id, "기기 ID를 복사했습니다") },
+                button("다시 확인") {
+                    Toast.makeText(this@SettingsActivity, "확인 중…", Toast.LENGTH_SHORT).show()
+                    Thread {
+                        License.refresh(this@SettingsActivity)
+                        runOnUiThread {
+                            statusLine.text = statusLabel()
+                            Toast.makeText(this@SettingsActivity, statusLabel(), Toast.LENGTH_LONG).show()
+                        }
+                    }.start()
+                },
             ))
-            addView(button("접근성 설정 열기") {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            })
-            panelBtn = button("플로팅 패널 열기") { togglePanel() }
-            addView(panelBtn)
         }
+        card("사용 방법").apply {
+            addView(hint(
+                "1. 패널의 '추가'를 눌러 나온 원을 누르고 싶은 자리로 옮깁니다. '더보기 → 녹화'로 화면을 직접 누르며 만들 수도 있습니다.\n" +
+                    "2. 원을 누르면 동작·대기 시간·횟수·순서를 바꿀 수 있습니다.\n" +
+                    "3. '시작'을 누르면 번호 순서대로 반복합니다. 볼륨 버튼으로도 멈출 수 있습니다.\n" +
+                    "4. '매크로'에서 지금 상태를 저장하고 불러옵니다. ⋯ 를 누르면 이름 바꾸기·복사·공유·삭제가 있습니다.\n" +
+                    "5. '예약'에서 시간을 정해 여러 매크로를 이어 실행하거나, 화면의 타이머를 읽어 자동으로 맞출 수 있습니다.\n\n" +
+                    "원 색: 빨강 = 순서대로, 파랑·초록 = 예약·실행 중, 검정 = 종결 동작"
+            ))
+        }
+    }
 
-        // 실행 설정
-        card("실행 설정").apply {
+    private fun buildRun() {
+        card("반복과 시간").apply {
             repeatEdit = numberEdit()
             loopDelayEdit = numberEdit()
             addView(row("반복 횟수 (0 = 무한)", repeatEdit))
-            addView(row("반복 사이 대기 (ms)", loopDelayEdit))
+            addView(row("반복 사이 대기 (ms)", loopDelayEdit, 100))
             limitHoursEdit = numberEdit()
             limitMinutesEdit = numberEdit()
-            addView(hmsLabelRow("실행 시간 제한", listOf(limitHoursEdit to "시간", limitMinutesEdit to "분")))
+            addView(hmsLabelRow("실행 시간 제한 (0 = 없음)", listOf(limitHoursEdit to "시간", limitMinutesEdit to "분")))
             startHoursEdit = numberEdit()
             startMinutesEdit = numberEdit()
             startSecondsEdit = numberEdit()
-            addView(hmsLabelRow("시작 대기", listOf(startHoursEdit to "시", startMinutesEdit to "분", startSecondsEdit to "초")))
-            addView(hint("반복 횟수와 실행 시간 중 먼저 끝나는 쪽에서 정지합니다. 시작 대기는 ▶ 뒤 그 시간이 지나야 시작합니다 (0 = 바로). 실행 중에는 화면이 꺼지지 않습니다."))
+            addView(hmsLabelRow("시작 대기 (0 = 바로)", listOf(startHoursEdit to "시간", startMinutesEdit to "분", startSecondsEdit to "초")))
+            keepAliveEdit = numberEdit()
+            addView(row("대기 중 유지 탭 (초)\n0 = 끔", keepAliveEdit, 10))
+            addView(hint("반복 횟수와 시간 제한 중 먼저 끝나는 쪽에서 멈춥니다. 예약을 쓰면 '시작 대기'는 무시됩니다. 유지 탭은 기다리는 동안 1번 포인트를 눌러 게임이 끊기지 않게 합니다."))
         }
-
-        // 속도 / 터치
-        card("속도 · 터치").apply {
+        card("속도").apply {
             tapDurationEdit = numberEdit()
-            addView(row("터치 누르는 시간 (ms)", tapDurationEdit))
+            addView(row("터치 누르는 시간 (ms)", tapDurationEdit, 5, 1))
             defaultDelayEdit = numberEdit()
-            addView(row("첫 포인트 기본 대기 (ms)", defaultDelayEdit))
-            maxSpeedCheck = CheckBox(this@SettingsActivity).apply { text = "최고 속도 모드 (누르는 시간 자동 단축·깜빡임 없음·정지 버튼 느려짐 → 볼륨 키로 정지)" }
-            addView(maxSpeedCheck)
-            addView(hint("터치 누르는 시간이 작을수록 연타가 빨라집니다. 가끔 안 먹히면 50~100으로 늘리세요. 최고 속도 모드에서는 볼륨 키로 정지하세요. ‘랜덤 딜레이 ±%’는 이제 각 포인트를 눌러서 포인트마다 따로 설정합니다 (매크로마다 저장됨)."))
-            splitTapsCheck = CheckBox(this@SettingsActivity).apply { text = "여러 위치 따로 보내기 (느려짐 · 안전)" }
-            addView(splitTapsCheck)
-            addView(hint("기본은 꺼짐 — 여러 포인트(서로 다른 위치)를 한 번에 묶어 보내 2개 이상이어도 1개처럼 빠릅니다. 일부 게임에서 첫 포인트만 눌리고 뒤 포인트가 안 눌리면 이 옵션을 켜세요(위치마다 따로 보내 안전하지만 느려집니다)."))
+            addView(row("새 포인트 기본 대기 (ms)", defaultDelayEdit, 10, 1))
+            addView(hint("누르는 시간이 짧을수록 연타가 빨라집니다. 가끔 안 먹히면 50~100으로 늘리세요."))
+            maxSpeedCheck = switch("최고 속도 모드", "누르는 시간을 자동으로 줄입니다. 정지 버튼이 느려지니 볼륨 버튼으로 멈추세요")
+            splitTapsCheck = switch("위치마다 따로 보내기", "여러 포인트 중 첫 포인트만 눌릴 때 켜세요. 느려집니다")
+            tapJitterCheck = switch("클릭 위치 흔들기", "원 안쪽에서 매번 조금씩 다른 곳을 누릅니다")
         }
-
-        // 정지 · 표시
-        card("정지 · 표시").apply {
-            addView(text("정지 방법").apply { setTypeface(typeface, Typeface.BOLD) })
+        card("멈추는 방법").apply {
             stopModeGroup = RadioGroup(this@SettingsActivity)
             StopMode.entries.forEach { mode ->
                 stopModeGroup.addView(RadioButton(this@SettingsActivity).apply {
                     id = View.generateViewId()
                     text = mode.label
+                    textSize = 14f
+                    setTextColor(Ui.INK)
                     tag = mode
-                })
+                }, Ui.wide())
             }
             addView(stopModeGroup)
-            highlightCheck = CheckBox(this@SettingsActivity).apply { text = "실행 중 포인트 강조 표시 (끄면 깜빡임 없음)" }
-            addView(highlightCheck)
-            swipeDebugCheck = CheckBox(this@SettingsActivity).apply { text = "동작 진단 표시 (실행되는 포인트 번호 · 밀기 완료/취소/실패 알림)" }
-            addView(swipeDebugCheck)
-            showMemoryCheck = CheckBox(this@SettingsActivity).apply { text = "메모리 표시 (패널 아래에 현재/전체 메모리 MB)" }
-            addView(showMemoryCheck)
-            tapJitterCheck = CheckBox(this@SettingsActivity).apply { text = "클릭 위치 흔들기 (포인트 안쪽에서 매번 조금씩 다른 위치를 누름)" }
-            addView(tapJitterCheck)
-            addView(hint("실행 중 볼륨 버튼(또는 볼륨 변경)으로 언제든 정지할 수 있습니다. '동작 진단 표시'를 켜면 어떤 포인트가 실제로 실행되는지 번호가 뜨고, 밀기(스크롤)는 완료/취소/실패가 뜹니다. 특정 포인트가 안 눌리는 원인을 찾을 때 켜세요."))
+            addView(hint("어느 쪽을 골라도 볼륨 버튼으로 언제든 멈출 수 있습니다."))
         }
-
-        // 예약 세션
-        card("예약 세션").apply {
-            addView(hint("▶을 누른 시점 기준으로 정한 시간마다 매크로 전체를 '횟수'만큼 실행합니다. 예: 3시간 뒤 10회. 세션이 있으면 '시작 대기'는 무시됩니다."))
-            sessionsBox = LinearLayout(this@SettingsActivity).apply { orientation = LinearLayout.VERTICAL }
-            addView(sessionsBox)
-            addView(button("세션 추가") { addSessionRow(0, 0, 0, 1) })
-            keepAliveEdit = numberEdit()
-            addView(row("대기 중 유지 탭 간격 (초, 0 = 끔)", keepAliveEdit))
-            addView(hint("대기 동안 이 간격마다 1번 포인트를 눌러 게임이 끊기는 것을 막습니다. 1번 포인트는 빈 곳에 두세요. (모든 매크로 공통)"))
+        card("화면과 안정성").apply {
+            resumeCheck = switch("꺼져도 예약 이어하기", "실행 중 앱이 꺼졌다 켜지면 남은 예약을 이어서 실행합니다")
+            dimCheck = switch("기다리는 동안 화면 어둡게", "예약 시간을 기다릴 때 배터리를 아끼려고 화면 밝기를 낮춥니다. 화면이 꺼지지는 않습니다")
+            highlightCheck = switch("실행 중 포인트 강조", "지금 누르는 원의 색을 바꿉니다. 끄면 깜빡임이 없습니다")
+            showMemoryCheck = switch("메모리 표시", "패널 아래에 메모리 사용량을 보여줍니다")
+            swipeDebugCheck = switch("동작 진단 표시", "실행한 포인트 번호와 밀기 결과를 보여줍니다. 특정 포인트가 안 눌릴 때 켜세요")
         }
-
-        // 포인트 목록
         card("포인트 목록").apply {
-            addView(hint("각 포인트의 대기 시간과 연속 터치 횟수. 위치·동작·순서는 화면의 원을 탭해서 바꾸세요."))
-            pointsBox = LinearLayout(this@SettingsActivity).apply { orientation = LinearLayout.VERTICAL }
+            addView(hint("대기 시간과 횟수를 한 번에 바꿉니다. 위치·동작·순서는 화면의 원을 눌러 바꾸세요."))
+            pointsBox = Ui.column(this@SettingsActivity)
             addView(pointsBox)
         }
+    }
 
-        // 저장
-        root.addView(button("설정 저장") {
-            if (save()) Toast.makeText(this, "저장했습니다", Toast.LENGTH_SHORT).show()
-        }.apply {
-            setBackgroundColor(Color.parseColor("#3D5AFE"))
-            setTextColor(Color.WHITE)
-            textSize = 16f
-        })
-
-        // 사용 방법 (맨 아래)
-        card("사용 방법").apply {
-            addView(hint(
-                "플로팅 패널 버튼\n" +
-                    "  ⠿ 끌어서 이동   ▶/■ 시작/정지\n" +
-                    "  ＋ 포인트 추가 (빨간 원을 원하는 곳으로)\n" +
-                    "  － 마지막 포인트 삭제\n" +
-                    "  🔁 전체 반복 횟수   ⏰ 예약   💾 매크로 저장/불러오기\n" +
-                    "  ⚙ 설정   ⇄/⇅ 가로·세로   ▲/▼ 접기·펼치기   ✕ 닫기\n" +
-                    "빨간 원 탭: 순서(◀▶)·삭제·동작·대기·횟수·확률·그룹·예약·종결 설정.\n" +
-                    "검정 원 = 종결 동작은 1회, 종료 매크로는 그 매크로의 반복 횟수만큼 실행(전체 반복이 끝난 뒤).\n" +
-                    "번호 순서대로, 각 포인트를 '횟수'만큼 누르고 매 터치 후 '대기'만큼 기다립니다."
-            ))
+    private fun buildShare() {
+        card("매크로 보내고 받기").apply {
+            addView(hint("저장된 매크로 전체를 6자리 번호나 코드로 보냅니다. 화면 크기가 다른 기기에서는 좌표가 자동으로 맞춰집니다."))
+            addView(button("매크로 모두 내보내기", 1) { exportAllMacros() }, Ui.wide(dp(8)))
+            addView(button("매크로 가져오기") { showImportMacros() }, Ui.wide(dp(8)))
         }
+        card("포인트 복구").apply {
+            addView(hint("다른 해상도에서 만들어 화면 밖으로 나간 포인트를 화면 안으로 끌어옵니다."))
+            addView(button("화면 밖 포인트 끌어오기") { rescuePoints() }, Ui.wide(dp(8)))
+        }
+    }
 
-        // 실행·연결 기록 (맨 아래) — 멈췄을 때 마지막 줄들을 보면 언제·왜 멈췄는지 알 수 있다
-        Store.runLog(this)?.let { log ->
-            card("📋 실행·연결 기록 (문제가 생기면 복사해 보내주세요)").apply {
-                addView(TextView(this@SettingsActivity).apply {
-                    text = log
-                    textSize = 11f
-                    setTextIsSelectable(true)
-                })
-                addView(button("기록 복사") {
-                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText("runlog", log))
-                    Toast.makeText(this@SettingsActivity, "복사했습니다", Toast.LENGTH_SHORT).show()
-                })
-                addView(button("기록 지우기") {
-                    Store.clearRunLog(this@SettingsActivity)
-                    Toast.makeText(this@SettingsActivity, "지웠습니다 (화면을 다시 열면 사라집니다)", Toast.LENGTH_SHORT).show()
-                })
+    private lateinit var logPage: LinearLayout
+
+    private fun buildLog() { logPage = page }
+
+    /** 기록 탭을 열 때마다 최신 내용으로 다시 채운다. */
+    private fun fillLog() {
+        page = logPage
+        logPage.removeAllViews()
+        Store.lastCrash(this)?.let { crash ->
+            card("지난 오류").apply {
+                addView(hint("복사해서 개발자에게 보내 주세요."))
+                addView(buttons(
+                    button("오류 복사") { copy("crash", crash, "오류를 복사했습니다") },
+                    button("지우기", 2) { Store.clearCrash(this@SettingsActivity); fillLog() },
+                ))
+                addView(text(crash).apply { textSize = 11f; setTextColor(Ui.RED); setTextIsSelectable(true) })
             }
         }
-
-        checkUpdate()
+        card("실행·연결 기록").apply {
+            val log = Store.runLog(this@SettingsActivity)
+            if (log.isNullOrBlank()) { addView(hint("아직 기록이 없습니다.")); return@apply }
+            addView(hint("멈추거나 이상할 때 마지막 줄들을 보면 이유를 알 수 있습니다."))
+            addView(buttons(
+                button("기록 복사") { copy("runlog", log, "복사했습니다") },
+                button("지우기", 2) { Store.clearRunLog(this@SettingsActivity); fillLog() },
+            ))
+            addView(text(log).apply { textSize = 11f; setTextIsSelectable(true); setPadding(0, dp(8), 0, 0) })
+        }
     }
 
     // ------------------------------------------------------------- updates
@@ -361,6 +371,7 @@ class SettingsActivity : Activity() {
         super.onResume()
         instance = this
         refresh()
+        ClickService.instance?.onSettingsVisibility()
     }
 
     /** 패널에서 설정이 바뀌었을 때 호출. 여기서 입력 중인 내용이 없을 때만 새 값으로 다시 그린다. */
@@ -372,11 +383,6 @@ class SettingsActivity : Activity() {
         config = Store.load(this)
         repeatEdit.setText(config.repeat.toString())
         loopDelayEdit.setText(config.loopDelayMs.toString())
-        sessionsBox.removeAllViews()
-        sessionRows.clear()
-        sessionRepeatEdits.clear()
-        sessionMacros.clear()
-        config.sessions.forEach { addSessionRow(it.startSec / 3600, it.startSec / 60 % 60, it.startSec % 60, it.repeats, it.macro) }
         keepAliveEdit.setText(config.keepAliveSec.toString())
         startHoursEdit.setText((config.startDelaySec / 3600).toString())
         startMinutesEdit.setText((config.startDelaySec / 60 % 60).toString())
@@ -394,6 +400,8 @@ class SettingsActivity : Activity() {
         showMemoryCheck.isChecked = config.showMemory
         tapJitterCheck.isChecked = config.tapJitter
         splitTapsCheck.isChecked = config.splitDistinctTaps
+        dimCheck.isChecked = config.dimWhileWaiting
+        resumeCheck.isChecked = config.autoResume
         tapDurationEdit.setText(config.tapDurationMs.toString())
         renderPoints()
         renderStatus()
@@ -405,10 +413,10 @@ class SettingsActivity : Activity() {
         val edits = listOf(
             repeatEdit, loopDelayEdit, keepAliveEdit, startHoursEdit, startMinutesEdit, startSecondsEdit,
             limitHoursEdit, limitMinutesEdit, defaultDelayEdit, tapDurationEdit,
-        ) + delayEdits + tapsEdits + sessionRows.flatMap { it.toList() } + sessionRepeatEdits
-        val checks = listOf(highlightCheck, maxSpeedCheck, swipeDebugCheck, showMemoryCheck, tapJitterCheck, splitTapsCheck)
+        ) + delayEdits + tapsEdits
+        val checks = listOf(highlightCheck, maxSpeedCheck, swipeDebugCheck, showMemoryCheck, tapJitterCheck, splitTapsCheck, dimCheck, resumeCheck)
         return edits.joinToString("|") { it.text.toString() } + "#" + checks.joinToString("|") { it.isChecked.toString() } +
-            "#" + stopModeGroup.checkedRadioButtonId + "#" + sessionMacros.joinToString("|")
+            "#" + stopModeGroup.checkedRadioButtonId
     }
 
     private var savedForm = ""
@@ -416,6 +424,7 @@ class SettingsActivity : Activity() {
     override fun onPause() {
         super.onPause()
         if (instance === this) instance = null
+        ClickService.instance?.onSettingsVisibility()
         // 바꾼 게 없으면 저장하지 않는다. 저장하면 실행 중인 매크로가 멈추고,
         // 설정창을 띄워 둔 채 패널에서 불러온 매크로가 옛 입력값으로 덮어써진다.
         if (formState() != savedForm) save()
@@ -428,16 +437,14 @@ class SettingsActivity : Activity() {
 
     private fun renderStatus() {
         val service = ClickService.instance
-        if (service == null) {
-            statusText.text = "상태: 접근성 서비스 꺼짐"
-            statusText.setTextColor(Color.parseColor("#C62828"))
-            panelBtn.isEnabled = false
-        } else {
-            statusText.text = "상태: 접근성 서비스 켜짐"
-            statusText.setTextColor(Color.parseColor("#2E7D32"))
-            panelBtn.isEnabled = true
-            panelBtn.text = if (service.isPanelShown) "플로팅 패널 닫기" else "플로팅 패널 열기"
-        }
+        val on = service != null
+        statusText.text = if (on) "사용할 준비가 됐습니다" else "접근성 권한이 필요합니다"
+        statusText.setTextColor(if (on) Ui.GREEN else Ui.RED)
+        statusHint.text = if (on) "패널을 열고 게임 화면에서 사용하세요."
+        else "화면을 대신 누르려면 접근성에서 '${getString(R.string.app_name)}'를 켜야 합니다.\n회색으로 막혀 있으면 앱 정보 → ⋮ → '제한된 설정 허용'을 누른 뒤 다시 켜세요."
+        accessBtn.visibility = if (on) View.GONE else View.VISIBLE
+        panelBtn.visibility = if (on) View.VISIBLE else View.GONE
+        panelBtn.text = if (service?.isPanelShown == true) "플로팅 패널 닫기" else "플로팅 패널 열기"
     }
 
     private fun togglePanel() {
@@ -465,77 +472,29 @@ class SettingsActivity : Activity() {
             delayEdits.add(edit)
             val tapsEdit = numberEdit().apply { setText(p.taps.toString()) }
             tapsEdits.add(tapsEdit)
-            val del = Button(this).apply {
-                text = "삭제"
-                setOnClickListener {
-                    save()
-                    if (i !in config.points.indices) return@setOnClickListener
-                    Store.removePoint(config.points, i)
-                    Store.save(this@SettingsActivity, config)
-                    ClickService.instance?.reload()
-                    renderPoints()
-                    savedForm = formState()
-                }
+            val del = button("삭제", 2) {
+                // 입력한 값이 잘못됐으면 저장 안내만 하고 지우지 않는다 (번호가 어긋나는 것 방지)
+                if (!save() || i !in config.points.indices) return@button
+                Store.removePoint(config.points, i)
+                Store.save(this, config)
+                ClickService.instance?.reload()
+                renderPoints()
+                savedForm = formState()
             }
-            val tag = if (p.scheduled) "  [예약]" else ""
-            pointsBox.addView(text("#${i + 1}  (${p.x}, ${p.y})$tag").apply {
-                setTypeface(typeface, Typeface.BOLD)
-                setPadding(0, dp(8), 0, 0)
+            val tag = (if (p.action == Action.TAP) "" else " · ${p.action.label}") + (if (p.scheduled) " · 예약" else "") + (if (p.ending) " · 종결" else "")
+            pointsBox.addView(Ui.text(this, "${i + 1}번$tag", 13.5f, Ui.INK, true).apply { setPadding(0, dp(12), 0, dp(4)) })
+            pointsBox.addView(Ui.row(this).apply {
+                fun lp(w: Float) = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, w)
+                addView(hint("대기 ms "))
+                addView(edit, lp(1.2f))
+                addView(hint("  횟수 "))
+                addView(tapsEdit, lp(1f))
+                addView(del, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
             })
-            val line = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(TextView(this@SettingsActivity).apply { text = "대기(ms)" })
-                addView(edit, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                addView(TextView(this@SettingsActivity).apply { text = " 횟수" })
-                addView(tapsEdit, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.6f))
-                addView(del)
-            }
-            pointsBox.addView(line)
         }
     }
 
     /** 입력값을 검증해 저장. 잘못된 값이 있으면 false. */
-    private fun addSessionRow(h: Int, m: Int, s: Int, repeats: Int, macro: String = "") {
-        val he = numberEdit().apply { setText(h.toString()) }
-        val me = numberEdit().apply { setText(m.toString()) }
-        val se = numberEdit().apply { setText(s.toString()) }
-        val re = numberEdit().apply { setText(repeats.toString()) }
-        sessionRows.add(Triple(he, me, se))
-        sessionRepeatEdits.add(re)
-        sessionMacros.add(macro)
-        lateinit var row: LinearLayout
-        val del = Button(this).apply {
-            text = "삭제"
-            setOnClickListener {
-                val idx = sessionRows.indexOfFirst { it.first === he }
-                if (idx >= 0) {
-                    sessionRows.removeAt(idx); sessionRepeatEdits.removeAt(idx); sessionMacros.removeAt(idx)
-                }
-                sessionsBox.removeView(row)
-            }
-        }
-        row = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(TextView(this@SettingsActivity).apply {
-                text = "매크로: " + macro.ifEmpty { "현재" } + "  (매크로 지정은 패널 ⏰ 예약에서)"
-            })
-            addView(LinearLayout(this@SettingsActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                listOf(he to "시", me to "분", se to "초").forEach { (e, u) ->
-                    addView(e, LinearLayout.LayoutParams(dp(42), LinearLayout.LayoutParams.WRAP_CONTENT))
-                    addView(TextView(this@SettingsActivity).apply { text = u })
-                }
-                addView(TextView(this@SettingsActivity).apply { text = "  " })
-                addView(re, LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.WRAP_CONTENT))
-                addView(TextView(this@SettingsActivity).apply { text = "회(0=무한) " })
-                addView(del)
-            })
-        }
-        sessionsBox.addView(row)
-    }
-
     private fun save(): Boolean {
         val repeat = repeatEdit.text.toString().toIntOrNull()
         val loopDelay = loopDelayEdit.text.toString().toLongOrNull()
@@ -579,21 +538,6 @@ class SettingsActivity : Activity() {
         latest.loopDelayMs = loopDelay
         latest.maxRunMinutes = Store.hmsToSec(limitHours, limitMinutes, 0) / 60
         latest.startDelaySec = Store.hmsToSec(startH, startM, startS)
-        val newSessions = mutableListOf<RunSession>()
-        for (i in sessionRows.indices) {
-            val (h, m, sec) = sessionRows[i]
-            val hv = h.text.toString().ifBlank { "0" }.toIntOrNull()
-            val mv = m.text.toString().ifBlank { "0" }.toIntOrNull()
-            val sv = sec.text.toString().ifBlank { "0" }.toIntOrNull()
-            val rep = sessionRepeatEdits[i].text.toString().ifBlank { "1" }.toIntOrNull()
-            if (hv == null || mv == null || sv == null || rep == null || hv < 0 || mv < 0 || sv < 0 || rep < 0) {
-                Toast.makeText(this, "예약 세션: 시간과 횟수는 0 이상(횟수 0 = 무한)으로 입력하세요", Toast.LENGTH_SHORT).show()
-                return false
-            }
-            newSessions.add(RunSession(Store.hmsToSec(hv, mv, sv), rep, sessionMacros.getOrNull(i) ?: ""))
-        }
-        newSessions.sortBy { it.startSec }
-        latest.sessions = newSessions
         val keepAlive = keepAliveEdit.text.toString().ifBlank { "0" }.toIntOrNull()
         if (keepAlive == null || keepAlive < 0) {
             Toast.makeText(this, "유지 탭 간격은 0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
@@ -609,6 +553,8 @@ class SettingsActivity : Activity() {
         latest.showMemory = showMemoryCheck.isChecked
         latest.tapJitter = tapJitterCheck.isChecked
         latest.splitDistinctTaps = splitTapsCheck.isChecked
+        latest.dimWhileWaiting = dimCheck.isChecked
+        latest.autoResume = resumeCheck.isChecked
         latest.tapDurationMs = tapDuration
         Store.save(this, latest)
         config = latest
@@ -618,69 +564,39 @@ class SettingsActivity : Activity() {
     }
 
     // ------------------------------------------------------------- widgets
-    /** 섹션 카드를 만들어 root에 추가하고 반환한다. */
-    private fun card(titleText: String): LinearLayout {
-        val header = TextView(this).apply {
-            text = titleText
-            textSize = 16f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#3D5AFE"))
-            setPadding(0, 0, 0, dp(8))
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(14).toFloat()
+    /** 흰 카드를 만들어 지금 탭에 붙인다. */
+    private fun card(titleText: String?): LinearLayout = Ui.column(this).apply {
+        background = Ui.round(android.graphics.Color.WHITE, dp(18).toFloat())
+        setPadding(dp(18), dp(16), dp(18), dp(16))
+        if (titleText != null) addView(Ui.text(context, titleText, 16f, Ui.INK, true).apply { setPadding(0, 0, 0, dp(6)) })
+        page.addView(this, Ui.wide().apply { bottomMargin = dp(12) })
+    }
+
+    private fun LinearLayout.switch(title: String, desc: String): CompoundButton {
+        val (row, sw) = Ui.switchRow(context, title, desc)
+        addView(row)
+        return sw
+    }
+
+    private fun hint(s: String) = Ui.hint(this, s)
+    private fun text(s: String) = Ui.text(this, s)
+    private fun button(s: String, kind: Int = 0, onClick: () -> Unit) = Ui.button(this, s, kind, onClick)
+
+    /** 버튼을 같은 너비로 나란히 */
+    private fun buttons(vararg list: View) = Ui.row(this).apply {
+        setPadding(0, dp(8), 0, dp(4))
+        list.forEachIndexed { i, b -> addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { if (i > 0) leftMargin = dp(8) }) }
+    }
+
+    /** '라벨' 아래에 '[입력]단위 [입력]단위' 한 줄. */
+    private fun hmsLabelRow(label: String, fields: List<Pair<EditText, String>>) = Ui.column(this).apply {
+        addView(text(label).apply { setPadding(0, dp(8), 0, dp(6)) })
+        addView(Ui.row(context).apply {
+            fields.forEach { (e, unit) ->
+                addView(e, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(hint(unit).apply { setPadding(dp(5), 0, dp(10), 0) })
             }
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
-            addView(header)
-        }
-        root.addView(box)
-        return box
-    }
-
-    /** 카드 안의 설명(회색 작은 글씨). */
-    private fun hint(s: String) = TextView(this).apply {
-        text = s
-        textSize = 13f
-        setTextColor(Color.parseColor("#777777"))
-        setPadding(0, dp(4), 0, dp(2))
-    }
-
-    /** '라벨  [입력]단위 [입력]단위' 한 줄. */
-    private fun hmsLabelRow(label: String, fields: List<Pair<EditText, String>>) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        addView(TextView(this@SettingsActivity).apply {
-            text = label
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        fields.forEach { (e, unit) ->
-            addView(e, LinearLayout.LayoutParams(dp(46), LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(TextView(this@SettingsActivity).apply { text = " $unit " })
-        }
-    }
-
-    private fun title(s: String) = TextView(this).apply {
-        text = s
-        textSize = 18f
-        setTypeface(typeface, Typeface.BOLD)
-        setPadding(0, dp(16), 0, dp(4))
-    }
-
-    private fun text(s: String) = TextView(this).apply {
-        text = s
-        textSize = 14f
-        setPadding(0, dp(2), 0, dp(2))
-    }
-
-    private fun button(s: String, onClick: () -> Unit) = Button(this).apply {
-        text = s
-        setOnClickListener { onClick() }
     }
 
     // ---------- 매크로 공유(설정 창) ----------
@@ -819,18 +735,7 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun numberEdit() = EditText(this).apply {
-        inputType = InputType.TYPE_CLASS_NUMBER
-        setSingleLine()
-    }
+    private fun numberEdit() = Ui.numberField(this, "")
 
-    private fun row(label: String, edit: EditText) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        addView(TextView(this@SettingsActivity).apply {
-            text = label
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        addView(edit, LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT))
-    }
+    private fun row(label: String, edit: EditText, step: Int = 1, min: Int = 0) = Ui.stepRow(this, label, edit, step, min)
 }

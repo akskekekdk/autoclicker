@@ -161,7 +161,7 @@ object Updater {
                 try {
                     activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
                 } catch (_: Exception) {
-                    android.widget.Toast.makeText(activity, "브라우저를 열 수 없습니다", android.widget.Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "브라우저를 열 수 없습니다", Toast.LENGTH_SHORT).show()
                 }
             }
         }.start()
