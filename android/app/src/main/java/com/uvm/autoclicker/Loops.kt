@@ -110,6 +110,12 @@ class RunOrder(from: List<Int>, spans: List<LoopSpan>) {
 
     val size: Int = top.fold(0L) { s, n -> capped(s + n.total) }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
+    /** 한 바퀴를 도는 동안 각 포인트 단계의 값(ms)을 반복 횟수만큼 모두 더한 값 */
+    fun sum(ms: (Int) -> Double): Double {
+        fun of(n: Node): Double = if (n.pi >= 0) ms(n.pi) else n.kids.sumOf { of(it) } * n.times
+        return top.sumOf { of(it) }
+    }
+
     /** n번째에 실행할 포인트 번호 */
     fun pointAt(n: Int): Int {
         var rest = n.toLong()

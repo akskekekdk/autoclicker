@@ -131,6 +131,8 @@ data class Config(
     var dimWhileWaiting: Boolean = false,
     /** 앱이 갑자기 죽었다가 다시 켜지면 남은 예약을 이어서 실행할지 */
     var autoResume: Boolean = true,
+    /** 이 매크로의 타이머 자동 세팅 (매크로마다 따로 저장된다) */
+    var auto: AutoTimer = AutoTimer(),
 ) {
     /** 포인트 좌표의 기준 화면. null = 예전 기록이라 screenW/H/screenReal 로 짐작해야 함 */
     var spec: ScreenSpec? = null
@@ -157,6 +159,7 @@ object Store {
         } catch (e: Exception) {
             Config()
         }
+        migrateAuto(ctx, cfg)
         // 빠른 기본값을 기존 사용자 설정에 한 번만 적용한다 (이후엔 사용자가 자유롭게 바꿀 수 있음)
         if (!cfg.fastDefaultsApplied) {
             cfg.maxSpeed = true
@@ -340,8 +343,44 @@ object Store {
             val rep = m.optInt("repeat", 0)
             val sessions = m.optJSONArray("sessions")?.length() ?: 0
             "포인트 ${n}개 · " + (if (sec > 0) "${Ui.hms(sec.toLong())} 동안" else if (rep == 0) "무한" else "${rep}회") +
-                if (sessions > 0) " · 예약 ${sessions}개" else ""
+                (if (sessions > 0) " · 예약 ${sessions}개" else "") +
+                if (m.optJSONObject("auto")?.optBoolean("enabled") == true) " · 타이머" else ""
         }
+    }
+
+    /**
+     * 매크로별로 전체 순서를 한 바퀴 도는 데 걸리는 시간(ms). 반복 구간·연속 횟수·대기를 모두 포함한다.
+     * 최고 속도 같은 앱 전체 설정은 app 의 것을 쓴다. 기본 순서가 없는 매크로(예약 포인트만 있음)는 빠진다.
+     */
+    fun macroCycleMs(ctx: Context, app: Config): Map<String, Double> {
+        val all = macros(ctx)
+        val out = mutableMapOf<String, Double>()
+        for (k in all.keys()) {
+            try { cycleMs(fromJson(all.getJSONObject(k)), app)?.let { out[k] = it } } catch (_: Exception) {}
+        }
+        return out
+    }
+
+    fun cycleMs(cfg: Config, app: Config): Double? {
+        val main = cfg.points.indices.filter { !cfg.points[it].scheduled && !cfg.points[it].ending }
+        if (main.isEmpty()) return null
+        val tap = if (app.maxSpeed) minOf(cfg.tapDurationMs, ClickService.FAST_TAP_MS) else cfg.tapDurationMs
+        val step = main.mapIndexed { n, i ->
+            val p = cfg.points[i]
+            val hold = when {
+                p.action != Action.TAP && p.action != Action.BACK -> p.swipeMs.coerceIn(1, 60_000)
+                p.tapDurationMs > 0 -> p.tapDurationMs
+                else -> tap
+            }
+            val one = (hold + p.delayMs).toDouble()
+            // 시간 반복은 정한 시간이 지난 뒤 시작한 한 번까지 누르고 넘어간다
+            val ms = if (p.repeatSec > 0) (Math.ceil(p.repeatSec * 1000 / one) + 1) * one else one * p.taps
+            val next = cfg.points[main[(n + 1) % main.size]]
+            // 위치마다 따로 보내는 설정이면 다른 위치로 넘어갈 때 최소 간격이 있다
+            val moves = app.splitDistinctTaps && (next.x != p.x || next.y != p.y)
+            i to ms + if (moves) (ClickService.MIN_DISTINCT_TAP_MS - p.delayMs).coerceAtLeast(0) else 0
+        }.toMap()
+        return RunOrder(main, Loops.spans(cfg.points)).sum { step.getValue(it) } + cfg.loopDelayMs
     }
 
     fun saveMacro(ctx: Context, name: String, cfg: Config) {
@@ -389,6 +428,10 @@ object Store {
         all.keys().asSequence().toList().forEach { k ->
             val m = all.optJSONObject(k) ?: return@forEach
             if (m.optString("currentMacro") == old) m.put("currentMacro", new)
+            m.optJSONObject("auto")?.let { ao ->
+                val a = AutoTimer.fromJson(ao)
+                if (a.usesMacro(old)) { a.renameMacro(old, new); m.put("auto", a.toJson()) }
+            }
             val s = m.optJSONArray("sessions") ?: return@forEach
             for (i in 0 until s.length()) {
                 val so = s.optJSONObject(i) ?: continue
@@ -397,8 +440,7 @@ object Store {
         }
         prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
         if (isFavorite(ctx, old)) { setFavorite(ctx, old, false); setFavorite(ctx, new, true) }
-        val auto = loadAuto(ctx)
-        if (auto.usesMacro(old)) { auto.renameMacro(old, new); saveAuto(ctx, auto) }
+        cfg.auto.renameMacro(old, new)
         cfg.sessions.forEach { if (it.macro == old) it.macro = new }
         if (cfg.currentMacro == old) cfg.currentMacro = new
         save(ctx, cfg)
@@ -599,6 +641,7 @@ object Store {
         cfg.startDelaySec = m.startDelaySec
         cfg.endMacro = "" // 종료 매크로 기능 제거: 매크로를 불러와도 되살리지 않는다
         cfg.sessions = m.sessions.map { it.copy() }.toMutableList()
+        cfg.auto = m.auto.copy()
         cfg.screenW = m.screenW
         cfg.screenH = m.screenH
         cfg.screenReal = m.screenReal
@@ -665,16 +708,41 @@ object Store {
     }
 
     // ------------------------------------------------------------- 타이머 자동 세팅
-    private const val AUTO_KEY = "auto_timer"
-
-    fun loadAuto(ctx: Context): AutoTimer = try {
-        AutoTimer.fromJson(JSONObject(prefs(ctx).getString(AUTO_KEY, null) ?: "{}"))
-    } catch (_: Exception) {
-        AutoTimer()
+    /** 저장된 매크로의 타이머 자동 세팅만 바꾼다 (포인트 등은 그대로). 그 매크로가 없으면 false. */
+    fun saveMacroAuto(ctx: Context, name: String, a: AutoTimer): Boolean {
+        val all = macros(ctx)
+        val m = all.optJSONObject(name) ?: return false
+        m.put("auto", a.toJson())
+        prefs(ctx).edit().putString(MACROS_KEY, all.toString()).apply()
+        return true
     }
 
-    fun saveAuto(ctx: Context, a: AutoTimer) {
-        prefs(ctx).edit().putString(AUTO_KEY, a.toJson().toString()).apply()
+    /** 타이머 위치까지 지정해 둔 매크로들의 세팅 (이름 → 세팅) */
+    fun macroAutos(ctx: Context): Map<String, AutoTimer> {
+        val all = macros(ctx)
+        return all.keys().asSequence().mapNotNull { k ->
+            all.optJSONObject(k)?.optJSONObject("auto")?.let { k to AutoTimer.fromJson(it) }
+        }.filter { it.second.hasRegion }.sortedBy { it.first }.toMap()
+    }
+
+    /**
+     * v208까지는 타이머 자동 세팅이 앱에 하나뿐이었다. 그것을 쓰던 매크로에 한 번만 옮긴다.
+     * 고른 매크로가 있으면 거기에, '항상'이었으면 지금 불러온 매크로와 본 매크로에 넣는다.
+     */
+    private const val OLD_AUTO_KEY = "auto_timer"
+    private fun migrateAuto(ctx: Context, cfg: Config) {
+        val o = try { JSONObject(prefs(ctx).getString(OLD_AUTO_KEY, null) ?: return) } catch (_: Exception) { JSONObject() }
+        val a = AutoTimer.fromJson(o)
+        val only = o.optJSONArray("only")?.let { l -> List(l.length()) { l.optString(it) } } ?: emptyList()
+        val always = if (o.has("always")) o.optBoolean("always") else a.enabled
+        val all = macros(ctx)
+        val to = if (always || only.isEmpty()) listOf(cfg.currentMacro, a.mainMacro) else only
+        fun own(name: String) = a.copy(mainMacro = if (a.mainMacro == name) "" else a.mainMacro)
+        if (a.hasRegion) {
+            to.forEach { n -> all.optJSONObject(n)?.put("auto", own(n).toJson()) }
+            if (always || only.isEmpty() || cfg.currentMacro in to) cfg.auto = own(cfg.currentMacro)
+        }
+        prefs(ctx).edit().putString(MACROS_KEY, all.toString()).putString(KEY, toJson(cfg).toString()).remove(OLD_AUTO_KEY).apply()
     }
 
     // ----------------------------------------------------------------- json
@@ -739,6 +807,7 @@ object Store {
             highlightOffApplied = o.optBoolean("highlightOffApplied", false),
             dimWhileWaiting = o.optBoolean("dimWhileWaiting", false),
             autoResume = o.optBoolean("autoResume", true),
+            auto = o.optJSONObject("auto")?.let { AutoTimer.fromJson(it) } ?: AutoTimer(),
         ).apply {
             // 예전 앱을 거치며 screenW/H 만 바뀐 기록이면 spec 은 낡은 값이라 쓰지 않는다
             spec = ScreenSpec.fromJson(o.optJSONArray("spec"))?.takeIf { it.w == screenW && it.h == screenH }
@@ -794,5 +863,6 @@ object Store {
             .put("highlightOffApplied", cfg.highlightOffApplied)
             .put("dimWhileWaiting", cfg.dimWhileWaiting)
             .put("autoResume", cfg.autoResume)
+            .put("auto", cfg.auto.toJson())
     }
 }

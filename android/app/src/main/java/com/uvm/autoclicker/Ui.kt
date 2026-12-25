@@ -231,6 +231,18 @@ object Ui {
 
     fun wide(top: Int = 0) = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = top }
 
+    /** 걸리는 시간을 말로: "1시간 2분 3초", 10초 미만은 "3.5초" */
+    fun duration(ms: Double): String {
+        if (ms < 9_950) return "%.1f초".format(java.util.Locale.US, ms / 1000).replace(".0초", "초").let { if (it == "0초") "0.1초 미만" else it }
+        if (ms > 1e14) return "아주 오래"
+        val s = Math.round(ms / 1000)
+        return listOfNotNull(
+            if (s >= 3600) "${s / 3600}시간" else null,
+            if (s / 60 % 60 > 0) "${s / 60 % 60}분" else null,
+            if (s % 60 > 0) "${s % 60}초" else null,
+        ).joinToString(" ")
+    }
+
     fun hms(sec: Long): String {
         val s = sec.coerceAtLeast(0)
         return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
