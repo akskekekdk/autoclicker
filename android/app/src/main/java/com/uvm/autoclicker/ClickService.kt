@@ -20,6 +20,7 @@ import android.text.SpannableString
 import android.text.style.RelativeSizeSpan
 import android.view.inputmethod.EditorInfo
 import android.view.ContextThemeWrapper
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -72,8 +73,12 @@ class ClickService : AccessibilityService() {
         /** 이 시간마다 한 번씩 더 길게 쉬어 입력이 들어갈 틈을 준다 */
         private const val BREATHE_EVERY_MS = 350L
         private const val BREATHE_PAUSE_MS = 60L
-        /** 실행 시작 후 첫 터치까지의 짧은 지연 (감지층·마커 창 안정화) */
-        private const val FIRST_TAP_DELAY_MS = 150L
+        /** 첫 터치 전, 감지층·마커 창이 화면에 반영(2프레임)된 뒤 두는 짧은 여유 */
+        private const val FIRST_TAP_SETTLE_MS = 15L
+        /** 화면 프레임 신호가 오지 않을 때(화면 꺼짐 등) 이 시간이 지나면 그냥 시작한다 */
+        private const val FIRST_TAP_MAX_WAIT_MS = 150L
+        /** 이미 보낸 묶음의 터치가 남아 있을 수 있는 최대 시간 (최고 속도 묶음 길이 + 여유) */
+        private const val INFLIGHT_MS = 1200L
         /** 밀기(스크롤) 직전에 두는 여유 (앞 동작이 끝나고 화면이 정리될 시간) */
         private const val SWIPE_LEAD_MS = 120L
         /** 밀기 전 시작점을 꾹 누르는 시간 (목록이 손가락을 잡도록) */
@@ -89,7 +94,7 @@ class ClickService : AccessibilityService() {
          * 정지 후 이 시간 동안은 마커가 터치를 받지 않는다. 이미 보낸 묶음의 남은 터치가
          * 마커에 닿아 설정 창이 열리는 것을 막는다 (묶음 길이 + 여유).
          */
-        private const val STOP_GRACE_MS = 800L
+        private const val STOP_GRACE_MS = BATCH_WINDOW_FAST_MS + 200L
         /** 실행 시간 제한 확인/남은 시간 표시 갱신 주기 */
         private const val TIME_CHECK_MS = 30_000L
         /** 화면 켜짐 잠금 최대 유지 시간 (안전장치, 정지하면 바로 해제) */
@@ -204,14 +209,13 @@ class ClickService : AccessibilityService() {
         val r = markerPx * 0.3f
         if (r < 1f) return base
         if (jitLast.size < (pi + 1) * 2) jitLast = jitLast.copyOf((pi + 1) * 2)
-        val dm = resources.displayMetrics
         var x = base[0]
         var y = base[1]
         for (attempt in 0 until 4) {
             val ang = Random.nextFloat() * (2f * Math.PI.toFloat())
             val rad = Math.sqrt(Random.nextFloat().toDouble()).toFloat() * r
-            x = (base[0] + Math.cos(ang.toDouble()).toFloat() * rad).coerceIn(1f, dm.widthPixels - 1f)
-            y = (base[1] + Math.sin(ang.toDouble()).toFloat() * rad).coerceIn(1f, dm.heightPixels - 1f)
+            x = (base[0] + Math.cos(ang.toDouble()).toFloat() * rad).coerceIn(1f, screenW - 1f)
+            y = (base[1] + Math.sin(ang.toDouble()).toFloat() * rad).coerceIn(1f, screenH - 1f)
             val dx = x - jitLast[pi * 2]
             val dy = y - jitLast[pi * 2 + 1]
             if (dx * dx + dy * dy >= 2.25f) break
@@ -220,6 +224,21 @@ class ClickService : AccessibilityService() {
         jitLast[pi * 2 + 1] = y
         return floatArrayOf(x, y)
     }
+    /** 실제 화면 전체 크기(내비게이션 바 포함). 실행 시작 때 갱신한다. 포인트 좌표가 이 좌표계를 쓴다 */
+    private var screenW = 1
+    private var screenH = 1
+    private fun refreshScreenSize() {
+        val (w, h) = Store.curScreen(this)
+        screenW = w.coerceAtLeast(2)
+        screenH = h.coerceAtLeast(2)
+    }
+    /** 이번 beginRun 에서 아직 첫 동작을 보내지 않았는가 */
+    private var firstDispatchPending = false
+    private var beginRunAt = 0L
+    /** 마지막으로 제스처를 보낸 시각 */
+    private var lastDispatchAt = 0L
+    /** 이 시각 전에 감지층에 닿은 터치는 무시한다 (앞 매크로가 보낸 묶음의 남은 터치일 수 있다) */
+    private var catcherArmedAt = 0L
     private var stoppedByTouchAt = 0L
     private var stoppedAt = 0L
     /** 실행 시간 제한이 있을 때 정지할 시각 (uptime 기준), 없으면 0 */
@@ -410,8 +429,8 @@ class ClickService : AccessibilityService() {
             try {
                 val sw = java.io.StringWriter()
                 e.printStackTrace(java.io.PrintWriter(sw))
-                Store.appendRunLog(appCtx, "💥 앱 비정상 종료: ${e.javaClass.simpleName}: ${e.message}")
-                Store.recordCrash(appCtx, "비정상 종료\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw")
+                Store.appendRunLog(appCtx, "💥 앱 비정상 종료: ${e.javaClass.simpleName}: ${e.message}", now = true)
+                Store.recordCrash(appCtx, "비정상 종료\n안드로이드 ${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw", now = true)
             } catch (_: Throwable) {}
             prev?.uncaughtException(thread, e)
         }
@@ -717,6 +736,8 @@ class ClickService : AccessibilityService() {
             },
             panelButton("👁", "숨기기") { toggleMarkersHidden() }.also { btn ->
                 eyeBtn = btn
+                // 숨긴 채 패널을 닫았다 다시 열어도 버튼 글자가 실제 상태와 맞게 한다
+                if (markersHidden) btn.text = buttonText("🙈", "보이기")
                 // 실행 중에도 쓸 수 있게: 실행 중에는 누르는 순간 바로 토글하고 이벤트를 소비해
                 // '화면 터치 정지'로 새지 않게 한다 (정지 버튼과 같은 방식).
                 btn.setOnTouchListener { _, e ->
@@ -763,7 +784,10 @@ class ClickService : AccessibilityService() {
 
     private fun togglePanelOrientation() {
         config.panelHorizontal = !config.panelHorizontal
-        Store.save(this, config)
+        // 예약 세션 실행 중에는 config 가 세션 매크로로 바뀌어 있다. 그대로 저장하면 본 매크로와 예약이 지워진다.
+        val own = savedConfig ?: baseConfig ?: config
+        own.panelHorizontal = config.panelHorizontal
+        Store.save(this, own)
         applyPanelOrientation()
         // 방향을 바꾼 뒤 패널이 화면 밖으로 나가지 않도록 위치를 보정
         expandedView.post {
@@ -2088,9 +2112,8 @@ class ClickService : AccessibilityService() {
             seqBtn?.text = buttonText("🔢", "순서")
         }
         // 현재 매크로에 포인트가 없어도, 예약 세션이 저장된 다른 매크로를 불러오게 돼 있으면 실행할 수 있다
-        val saved = Store.macroNames(this)
-        val sessionsHaveMacro = config.sessions.any { it.macro.isNotEmpty() && it.macro in saved }
-        if (config.points.isEmpty() && !sessionsHaveMacro) {
+        // (매크로 목록 읽기는 느릴 수 있어 포인트가 없을 때만 확인한다)
+        if (config.points.isEmpty() && Store.macroNames(this).let { saved -> config.sessions.none { it.macro in saved } }) {
             Toast.makeText(this, "＋ 버튼으로 터치할 위치를 먼저 추가하거나, 예약에 저장된 매크로를 지정하세요", Toast.LENGTH_SHORT).show()
             return
         }
@@ -2108,12 +2131,17 @@ class ClickService : AccessibilityService() {
         runLog("▶ 시작 (포인트 ${config.points.size}개, 최고속도=${config.maxSpeed})")
         handler.removeCallbacks(heartbeat); handler.postDelayed(heartbeat, HEARTBEAT_MS)
         startPingThread()
-        showRunNotification()
         playBtn.text = buttonText("■", "정지")
-        setMarkersTouchable(false)
         setKeepScreenOn(true) // 화면이 꺼지면 자동 터치가 멈추므로 실행(과 대기) 중에는 켜 둔다
-        acquireWakeLock(bright = false)
-        setScreenDimHint(true)
+        if (config.sessions.isNotEmpty() || config.startDelaySec > 0) {
+            showRunNotification()
+            setMarkersTouchable(false)
+            acquireWakeLock(bright = false)
+            setScreenDimHint(true)
+        } else {
+            // 바로 시작: 첫 클릭이 늦어지지 않게 알림은 클릭이 시작된 뒤에 띄운다 (마커·화면 켜짐은 beginRun 이 처리)
+            handler.postDelayed({ if (running) showRunNotification() }, 300)
+        }
         runBaseAt = SystemClock.uptimeMillis()
         if (config.sessions.isNotEmpty()) {
             // 예약 세션 모드: 각 세션의 '절대 시각'(▶ 기준)에 그 매크로를 실행한다.
@@ -2123,6 +2151,7 @@ class ClickService : AccessibilityService() {
             sessionFireAt = LongArray(scheduleSessions.size) { runBaseAt + scheduleSessions[it].startSec * 1000L }
             sessionIdx = -1
             advanceSession()
+            if (startAt > 0L) scheduleKeepAlive() // 첫 세션을 기다리는 동안에도 유지 탭을 보낸다
             scheduleSessionTick()
         } else if (config.startDelaySec > 0) {
             // 시작 대기: 이 동안은 화면을 자유롭게 쓸 수 있고, 시간이 되면 매크로를 시작한다 (■로 취소)
@@ -2135,6 +2164,13 @@ class ClickService : AccessibilityService() {
             activeRepeat = config.repeat
             beginRun()
         }
+    }
+
+    /** 다음 점검까지 1초. 그 전에 시작할 세션이 있으면 그 시각에 맞춰 늦지 않게 깨어난다. */
+    private fun nextSessionTickDelay(): Long {
+        val now = SystemClock.uptimeMillis()
+        val next = sessionFireAt.firstOrNull { it > now } ?: return 1000L
+        return (next - now).coerceIn(1L, 1000L)
     }
 
     /** 1초마다 예약 세션 시각을 점검한다 (유휴 대기 중에도, 실행 중에도 — 선점 처리). */
@@ -2150,7 +2186,7 @@ class ClickService : AccessibilityService() {
                 }
                 scheduleSessionTick()
             }
-        }, 1000)
+        }, nextSessionTickDelay())
     }
 
     /**
@@ -2195,7 +2231,7 @@ class ClickService : AccessibilityService() {
     /** 세션이 지정한 매크로를 config에 올린다 (빈 이름이거나 없으면 본 매크로). */
     private fun applySessionMacro(s: RunSession) {
         val base = baseConfig ?: config
-        if (s.macro.isNotEmpty() && s.macro in Store.macroNames(this)) {
+        if (s.macro.isNotEmpty()) {
             val c = Store.load(this)
             if (Store.applyMacro(this, s.macro, c)) {
                 c.sessions.clear() // 세션 안의 매크로가 또 예약을 돌리지 않게
@@ -2217,6 +2253,11 @@ class ClickService : AccessibilityService() {
             // 이 세션 매크로가 자기 반복을 다 마쳤다.
             // 뒤에 세션이 더 있으면 그 시각까지 유휴 대기(틱이 선점 실행), 마지막이면 종료한다.
             if (sessionIdx in 0 until scheduleSessions.size - 1) {
+                // 끝난 매크로의 남은 콜백·워치독을 무효화한다. 그러지 않으면 대기 중에 워치독이
+                // '콜백 유실'로 오해해 계속 클릭하거나, 포인트 수가 다르면 앱이 죽는다.
+                runEpoch++
+                watchdogRunnable?.let { handler.removeCallbacks(it) }
+                runEndAt = 0L
                 startAt = sessionFireAt[sessionIdx + 1]
                 removeTouchCatchers()
                 baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
@@ -2294,12 +2335,11 @@ class ClickService : AccessibilityService() {
 
     private val keepAliveRunnable = Runnable {
         if (running && startAt > 0 && config.keepAliveSec > 0 && markers.isNotEmpty()) try {
-            val v = markers[0].view
-            val loc = IntArray(2)
-            v.getLocationOnScreen(loc)
-            val dmK = resources.displayMetrics
-            val cx = (loc[0] + v.width / 2).toFloat().coerceIn(1f, (dmK.widthPixels - 1).toFloat())
-            val cy = (loc[1] + v.height / 2).toFloat().coerceIn(1f, (dmK.heightPixels - 1).toFloat())
+            // 마커를 숨겨 두면 뷰 위치를 알 수 없으므로(왼쪽 위 구석을 누르게 됨) 포인트 좌표를 쓴다
+            refreshScreenSize()
+            val p0 = config.points[0]
+            val cx = p0.x.toFloat().coerceIn(1f, screenW - 1f)
+            val cy = p0.y.toFloat().coerceIn(1f, screenH - 1f)
             val path = Path().apply { moveTo(cx, cy) }
             val g = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, 30))
@@ -2328,6 +2368,10 @@ class ClickService : AccessibilityService() {
     private fun beginRun() {
         runEpoch++ // 이전 실행 루프(선점당한 매크로)의 남은 콜백을 무효화한다
         val epoch = runEpoch
+        beginRunAt = SystemClock.uptimeMillis()
+        firstDispatchPending = true
+        catcherArmedAt = if (beginRunAt - lastDispatchAt < INFLIGHT_MS) beginRunAt + INFLIGHT_MS else 0L
+        refreshScreenSize()
         diag("▶실행시작 e$runEpoch (${config.points.size}p rep=$activeRepeat)")
         handler.removeCallbacks(keepAliveRunnable)
         acquireWakeLock(bright = true)
@@ -2350,11 +2394,10 @@ class ClickService : AccessibilityService() {
         // 마커 중심 = 포인트 좌표(화면 좌표)이므로 그대로 터치 지점이 된다.
         // 화면 밖(음수·해상도 초과) 좌표가 있으면 GestureDescription이 'Path bounds must not be negative'로
         // 예외를 던져 앱이 죽는다(안드로이드 7 등). 화면 안으로 제한해 둔다.
-        val dmT = resources.displayMetrics
         targets = config.points.map {
             floatArrayOf(
-                it.x.toFloat().coerceIn(1f, (dmT.widthPixels - 1).toFloat()),
-                it.y.toFloat().coerceIn(1f, (dmT.heightPixels - 1).toFloat())
+                it.x.toFloat().coerceIn(1f, screenW - 1f),
+                it.y.toFloat().coerceIn(1f, screenH - 1f)
             )
         }
         if (config.stopMode != StopMode.BUTTON_ONLY) addTouchCatchers()
@@ -2363,8 +2406,29 @@ class ClickService : AccessibilityService() {
         runEndAt = if (limitSec > 0) SystemClock.uptimeMillis() + limitSec * 1000L else 0L
         updateInfo()
         if (runEndAt > 0) scheduleTimeCheck()
-        // 감지층·마커 창이 자리잡기 전 첫 터치가 묻히지 않도록 아주 잠깐 뒤에 시작
-        handler.postDelayed({ if (running && epoch == runEpoch) dispatchBatch() }, FIRST_TAP_DELAY_MS)
+        // 감지층·마커 창이 자리잡기 전 첫 터치가 묻히지 않도록, 창 변경이 화면에 반영되는 2프레임만 기다렸다 시작한다
+        var begun = false
+        val begin = Runnable {
+            if (!begun && running && epoch == runEpoch) {
+                begun = true
+                dispatchBatch()
+            }
+        }
+        val choreographer = Choreographer.getInstance()
+        choreographer.postFrameCallback {
+            choreographer.postFrameCallback { handler.postDelayed(begin, FIRST_TAP_SETTLE_MS) }
+        }
+        handler.postDelayed(begin, FIRST_TAP_MAX_WAIT_MS)
+    }
+
+    /** beginRun 뒤 첫 동작을 보낼 때 한 번: 걸린 시간을 기록하고 화면 터치 감지를 켠다. */
+    private fun onFirstDispatch(gesture: Boolean) {
+        if (!firstDispatchPending) return
+        firstDispatchPending = false
+        val now = SystemClock.uptimeMillis()
+        // 새 제스처를 보내면 시스템이 앞 제스처를 취소하므로 곧바로 감지를 켜도 된다
+        if (gesture) catcherArmedAt = minOf(catcherArmedAt, now + 100)
+        runLog("첫 동작까지 ${now - beginRunAt}ms")
     }
 
     /** 실행 시간 제한: 남은 시간 표시를 갱신하고, 시간이 다 되면 정지한다. */
@@ -2403,7 +2467,9 @@ class ClickService : AccessibilityService() {
     /** 대기 중에는 화면을 어둡게 유지해 열·번인을 줄인다. */
     private fun setScreenDimHint(dim: Boolean) {
         val view = panel ?: return
-        panelParams.screenBrightness = if (dim) 0.05f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        val level = if (dim) 0.05f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (panelParams.screenBrightness == level) return
+        panelParams.screenBrightness = level
         wm.updateViewLayout(view, panelParams)
     }
 
@@ -2469,6 +2535,7 @@ class ClickService : AccessibilityService() {
             if (newV >= 0 && prevV >= 0 && newV != prevV &&
                 SystemClock.uptimeMillis() - runStartedAt > 800
             ) {
+                lastStopReason = "볼륨 변경"
                 stop()
                 Toast.makeText(this@ClickService, "볼륨 변경으로 정지했습니다", Toast.LENGTH_SHORT).show()
             }
@@ -2501,6 +2568,7 @@ class ClickService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         removeTouchCatchers()
         setKeepScreenOn(false)
+        setScreenDimHint(false) // 대기 중에 정지하면 어두워진 화면이 그대로 남던 문제 방지
         releaseWakeLock()
         runEndAt = 0L
         startAt = 0L
@@ -2589,7 +2657,7 @@ class ClickService : AccessibilityService() {
                 }
             } else {
                 view.setOnTouchListener { _, e ->
-                    if (e.actionMasked == MotionEvent.ACTION_DOWN) stopByTouch()
+                    if (e.actionMasked == MotionEvent.ACTION_DOWN && SystemClock.uptimeMillis() >= catcherArmedAt) stopByTouch()
                     true
                 }
             }
@@ -2723,13 +2791,16 @@ class ClickService : AccessibilityService() {
         val seq = ++batchSeq
         val now = SystemClock.uptimeMillis()
         if (activeTimed < 0) activeTimed = dueTimer(now)
-        if (activeTimed < 0 && mainIdx.isEmpty()) {
+        if (activeTimed < 0 && mainIdx.isEmpty() && !endingPass) {
             // 기본 순서가 없고 예약 포인트만 있는 경우: 다음 예약 시각까지 기다린다
             val next = timerNext.minOrNull() ?: Long.MAX_VALUE
             if (next == Long.MAX_VALUE) {
-                onRunDone("예약 동작을 모두 마쳤습니다")
+                // 종결 포인트가 있으면 끝내기 전에 실행한다
+                if (reachedEnd()) onRunDone("예약 동작을 모두 마쳤습니다") else dispatchBatch()
             } else {
-                handler.postDelayed({ dispatchBatch() }, (next - now).coerceIn(16, 1000))
+                handler.postDelayed({
+                    if (running && epoch == runEpoch && seq == batchSeq) dispatchBatch()
+                }, (next - now).coerceIn(1, 1000))
             }
             return
         }
@@ -2751,11 +2822,11 @@ class ClickService : AccessibilityService() {
         var backThisBatch = false // 이번 묶음이 뒤로가기(전역 동작)인가
         while (strokes < maxStrokes && (steps == 0 || t <= windowMs)) {
             // 예약 포인트만 있는 매크로에서 예약 실행이 끝나면 묶음을 마친다
-            if (activeTimed < 0 && mainIdx.isEmpty()) break
+            if (activeTimed < 0 && mainIdx.isEmpty() && !endingPass) break
             // 이번 바퀴에 실행할 게 하나도 없으면(그룹이 모두 건너뜀 등) 바퀴만 넘긴다
             if (activeTimed < 0 && cycleSteps.isEmpty()) {
                 cycle++
-                if (activeRepeat in 1..cycle) {
+                if (endingPass || activeRepeat in 1..cycle) {
                     if (reachedEnd()) { finished = true; break }
                     continue // 종결 패스 시작됨
                 }
@@ -2798,11 +2869,11 @@ class ClickService : AccessibilityService() {
                         Action.SWIPE_LEFT -> -d to 0f
                         else -> d to 0f
                     }
-                    val dm = resources.displayMetrics
-                    destX = (p[0] + dx).coerceIn(1f, dm.widthPixels - 1f)
-                    destY = (p[1] + dy).coerceIn(1f, dm.heightPixels - 1f)
+                    destX = (p[0] + dx).coerceIn(1f, screenW - 1f)
+                    destY = (p[1] + dy).coerceIn(1f, screenH - 1f)
                     path.lineTo(destX, destY)
-                    point.swipeMs
+                    // 시스템 제스처 최대 길이(60초)를 넘기면 예외로 앱이 죽는다
+                    point.swipeMs.coerceIn(1L, GestureDescription.getMaxGestureDuration() - t)
                 }
             }
             // 예약 포인트·시간반복 포인트는 매번 자기 확률로, 기본 순서는 정해진 값(cycleSteps)으로 터치 여부를 정한다.
@@ -2859,7 +2930,7 @@ class ClickService : AccessibilityService() {
                     if (index >= cycleSteps.size) {
                         index = 0
                         cycle++
-                        if (activeRepeat in 1..cycle) {
+                        if (endingPass || activeRepeat in 1..cycle) {
                             if (reachedEnd()) finished = true
                         } else {
                             gap += jitter(config.loopDelayMs, point.randomPercent)
@@ -2933,6 +3004,7 @@ class ClickService : AccessibilityService() {
                 }
             }
         }
+        onFirstDispatch(gesture = strokes > 0)
         if (strokes == 0) {
             // 뒤로가기 묶음이면 전역 뒤로가기 동작을 수행한다 (제스처가 아님)
             if (backThisBatch) {
@@ -2978,6 +3050,7 @@ class ClickService : AccessibilityService() {
             }
         }
         sentCount++
+        lastDispatchAt = SystemClock.uptimeMillis()
         if (!dispatchGesture(builder.build(), callback, handler)) {
             // false = 접근성 서비스 연결이 끊긴 상태. 예전에는 이걸 무시하고 계속 돌아 '켜져 있는데 클릭이 전혀 안 되는' 멈춤이 됐다.
             val nowF = SystemClock.uptimeMillis()
@@ -3005,7 +3078,7 @@ class ClickService : AccessibilityService() {
                 if (watchdogFires == 1) {
                     Toast.makeText(this, "클릭 신호가 끊겨 자동 복구했습니다 (다시 끊기면 접근성을 껐다 켜세요)", Toast.LENGTH_LONG).show()
                 }
-                dispatchBatch()
+                afterBatch() // 마지막 묶음이었다면 한 바퀴 더 돌지 않고 끝낸다
             }
         }
         watchdogRunnable = wd

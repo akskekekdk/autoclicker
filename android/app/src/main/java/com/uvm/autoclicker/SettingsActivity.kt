@@ -388,12 +388,28 @@ class SettingsActivity : Activity() {
         tapDurationEdit.setText(config.tapDurationMs.toString())
         renderPoints()
         renderStatus()
+        savedForm = formState()
     }
+
+    /** 화면에 보이는 입력값 전체. 사용자가 여기서 무언가 바꿨는지 비교하는 용도. */
+    private fun formState(): String {
+        val edits = listOf(
+            repeatEdit, loopDelayEdit, keepAliveEdit, startHoursEdit, startMinutesEdit, startSecondsEdit,
+            limitHoursEdit, limitMinutesEdit, defaultDelayEdit, tapDurationEdit,
+        ) + delayEdits + tapsEdits + sessionRows.flatMap { it.toList() } + sessionRepeatEdits
+        val checks = listOf(highlightCheck, maxSpeedCheck, swipeDebugCheck, showMemoryCheck, tapJitterCheck, splitTapsCheck)
+        return edits.joinToString("|") { it.text.toString() } + "#" + checks.joinToString("|") { it.isChecked.toString() } +
+            "#" + stopModeGroup.checkedRadioButtonId + "#" + sessionMacros.joinToString("|")
+    }
+
+    private var savedForm = ""
 
     override fun onPause() {
         super.onPause()
         if (instance === this) instance = null
-        save()
+        // 바꾼 게 없으면 저장하지 않는다. 저장하면 실행 중인 매크로가 멈추고,
+        // 설정창을 띄워 둔 채 패널에서 불러온 매크로가 옛 입력값으로 덮어써진다.
+        if (formState() != savedForm) save()
     }
 
     override fun onDestroy() {
@@ -417,7 +433,7 @@ class SettingsActivity : Activity() {
 
     private fun togglePanel() {
         val service = ClickService.instance ?: return
-        save()
+        if (formState() != savedForm) save()
         if (service.isPanelShown) {
             service.hidePanel()
         } else {
@@ -444,10 +460,12 @@ class SettingsActivity : Activity() {
                 text = "삭제"
                 setOnClickListener {
                     save()
+                    if (i !in config.points.indices) return@setOnClickListener
                     config.points.removeAt(i)
                     Store.save(this@SettingsActivity, config)
                     ClickService.instance?.reload()
                     renderPoints()
+                    savedForm = formState()
                 }
             }
             val tag = if (p.scheduled) "  [예약]" else ""
@@ -502,7 +520,7 @@ class SettingsActivity : Activity() {
                 }
                 addView(TextView(this@SettingsActivity).apply { text = "  " })
                 addView(re, LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.WRAP_CONTENT))
-                addView(TextView(this@SettingsActivity).apply { text = "회 " })
+                addView(TextView(this@SettingsActivity).apply { text = "회(0=무한) " })
                 addView(del)
             })
         }
@@ -559,8 +577,8 @@ class SettingsActivity : Activity() {
             val mv = m.text.toString().ifBlank { "0" }.toIntOrNull()
             val sv = sec.text.toString().ifBlank { "0" }.toIntOrNull()
             val rep = sessionRepeatEdits[i].text.toString().ifBlank { "1" }.toIntOrNull()
-            if (hv == null || mv == null || sv == null || rep == null || hv < 0 || mv < 0 || sv < 0 || rep < 1) {
-                Toast.makeText(this, "예약 세션: 시간은 0 이상, 횟수는 1 이상으로 입력하세요", Toast.LENGTH_SHORT).show()
+            if (hv == null || mv == null || sv == null || rep == null || hv < 0 || mv < 0 || sv < 0 || rep < 0) {
+                Toast.makeText(this, "예약 세션: 시간과 횟수는 0 이상(횟수 0 = 무한)으로 입력하세요", Toast.LENGTH_SHORT).show()
                 return false
             }
             newSessions.add(RunSession(hv * 3600 + mv * 60 + sv, rep, sessionMacros.getOrNull(i) ?: ""))
@@ -586,6 +604,7 @@ class SettingsActivity : Activity() {
         Store.save(this, latest)
         config = latest
         ClickService.instance?.reload()
+        savedForm = formState()
         return true
     }
 

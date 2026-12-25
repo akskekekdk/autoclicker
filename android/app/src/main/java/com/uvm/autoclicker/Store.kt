@@ -188,7 +188,7 @@ object Store {
      * 실제 화면 전체 크기(내비게이션 바·노치 포함, 현재 회전 반영). 포인트 좌표와 터치는 이 좌표계를 쓴다.
      * 앱 영역 크기(legacyScreen)는 3버튼/제스처 내비게이션에 따라 높이가 달라져 비율이 어긋나므로 이것을 기준으로 한다.
      */
-    private fun curScreen(ctx: Context): Pair<Int, Int> {
+    internal fun curScreen(ctx: Context): Pair<Int, Int> {
         return try {
             val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -423,14 +423,28 @@ object Store {
     private const val KEY_LAST_ALIVE = "last_alive_ms"
     private val runLogLock = Any()
 
-    fun appendRunLog(ctx: Context, msg: String) {
+    // 기록은 600줄을 통째로 다시 쓰므로 메인 스레드(클릭)를 막지 않게 전용 스레드에서 차례대로 쓴다
+    private val runLogExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "uvm-runlog").apply { isDaemon = true }
+    }
+
+    /** now=true: 곧 앱이 죽는 상황(크래시)이라 그 자리에서 디스크까지 바로 쓴다. */
+    fun appendRunLog(ctx: Context, msg: String, now: Boolean = false) {
+        val at = java.util.Date()
+        val app = ctx.applicationContext ?: ctx
+        if (now) writeRunLog(app, msg, at, true)
+        else try { runLogExecutor.execute { writeRunLog(app, msg, at, false) } } catch (_: Exception) {}
+    }
+
+    private fun writeRunLog(ctx: Context, msg: String, at: java.util.Date, flush: Boolean) {
         try {
             synchronized(runLogLock) {
-                val t = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                val t = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(at)
                 val lines = (prefs(ctx).getString(RUNLOG_KEY, "") ?: "").split('\n').filter { it.isNotBlank() }.toMutableList()
                 lines.add("$t $msg")
                 while (lines.size > RUNLOG_MAX_LINES) lines.removeAt(0)
-                prefs(ctx).edit().putString(RUNLOG_KEY, lines.joinToString("\n")).apply()
+                val e = prefs(ctx).edit().putString(RUNLOG_KEY, lines.joinToString("\n"))
+                if (flush) e.commit() else e.apply()
             }
         } catch (_: Exception) {}
     }
@@ -451,8 +465,11 @@ object Store {
         try { prefs(ctx).edit().remove(RUNLOG_KEY).apply() } catch (_: Exception) {}
     }
 
-    fun recordCrash(ctx: Context, text: String) {
-        try { prefs(ctx).edit().putString(CRASH_KEY, text).apply() } catch (_: Exception) {}
+    fun recordCrash(ctx: Context, text: String, now: Boolean = false) {
+        try {
+            val e = prefs(ctx).edit().putString(CRASH_KEY, text)
+            if (now) e.commit() else e.apply()
+        } catch (_: Exception) {}
     }
 
     fun lastCrash(ctx: Context): String? = prefs(ctx).getString(CRASH_KEY, null)
