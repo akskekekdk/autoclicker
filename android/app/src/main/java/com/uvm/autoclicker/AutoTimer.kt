@@ -1,11 +1,12 @@
 package com.uvm.autoclicker
 
 import android.graphics.Rect
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * 타이머 자동 세팅: 이동 매크로 → 화면의 타이머 읽기 → 복귀 매크로 → (대기 중 매크로) → 시간이 되면 본 매크로 → 처음부터.
- * 특정 매크로에 속하지 않는 앱 전체 설정이다.
+ * 설정은 하나지만, only 에 고른 매크로를 불러온 상태로 시작할 때만 쓴다 (always 면 언제나).
  */
 data class AutoTimer(
     var enabled: Boolean = false,
@@ -31,7 +32,20 @@ data class AutoTimer(
     var retries: Int = 3,
     /** 본 매크로가 끝나면 처음부터 되풀이할지 */
     var loop: Boolean = true,
+    /** 어떤 매크로를 불러왔든 항상 타이머를 읽을지 */
+    var always: Boolean = false,
+    /** always 가 아닐 때, 이 매크로들을 불러온 상태로 시작할 때만 타이머를 읽는다 */
+    var only: List<String> = emptyList(),
 ) {
+    /** macro 를 불러온 상태로 ▶을 누르면 타이머를 읽는가 */
+    fun activeFor(macro: String) = enabled && (always || (macro.isNotEmpty() && macro in only))
+
+    /** macro 에서는 타이머를 읽지 않게 한다. 다른 매크로의 설정은 그대로 둔다. */
+    fun turnOffFor(macro: String) {
+        if (!activeFor(macro)) return
+        if (always || only.size <= 1) enabled = false else only = only - macro
+    }
+
     val hasRegion get() = right - left >= 8 && bottom - top >= 8
 
     /** 지금 화면 크기에 맞춘 타이머 자리. 가로/세로 방향이 다르면 null. */
@@ -42,13 +56,14 @@ data class AutoTimer(
         return Rect(left * w / screenW, top * h / screenH, right * w / screenW, bottom * h / screenH)
     }
 
-    fun usesMacro(name: String) = name == goMacro || name == backMacro || name == idleMacro || name == mainMacro
+    fun usesMacro(name: String) = name == goMacro || name == backMacro || name == idleMacro || name == mainMacro || name in only
 
     fun renameMacro(old: String, new: String) {
         if (goMacro == old) goMacro = new
         if (backMacro == old) backMacro = new
         if (idleMacro == old) idleMacro = new
         if (mainMacro == old) mainMacro = new
+        only = only.map { if (it == old) new else it }
     }
 
     fun toJson(): JSONObject = JSONObject()
@@ -57,6 +72,7 @@ data class AutoTimer(
         .put("l", left).put("t", top).put("r", right).put("b", bottom).put("sw", screenW).put("sh", screenH)
         .put("offsetMs", offsetMs).put("hm", twoIsHourMinute).put("settleMs", settleMs)
         .put("retries", retries).put("loop", loop)
+        .put("always", always).put("only", JSONArray(only))
 
     companion object {
         fun fromJson(o: JSONObject) = AutoTimer(
@@ -66,6 +82,9 @@ data class AutoTimer(
             o.optInt("offsetMs", 0).coerceIn(-3_600_000, 3_600_000), o.optBoolean("hm", false),
             o.optInt("settleMs", 1500).coerceIn(0, 120_000),
             o.optInt("retries", 3).coerceIn(0, 1000), o.optBoolean("loop", true),
+            // 이 구분이 없던 버전에서 만든 설정은 항상 읽는 것이었다
+            if (o.has("always")) o.optBoolean("always") else o.optBoolean("enabled"),
+            o.optJSONArray("only")?.let { a -> List(a.length()) { a.optString(it) } } ?: emptyList(),
         )
     }
 }

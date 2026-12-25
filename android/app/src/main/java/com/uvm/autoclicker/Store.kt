@@ -552,6 +552,8 @@ object Store {
     fun setLastAlive(ctx: Context) {
         try { prefs(ctx).edit().putLong(KEY_LAST_ALIVE, System.currentTimeMillis()).apply() } catch (_: Exception) {}
     }
+    fun lastExitSeen(ctx: Context): Long = prefs(ctx).getLong("last_exit_seen", 0L)
+    fun setLastExitSeen(ctx: Context, at: Long) = prefs(ctx).edit().putLong("last_exit_seen", at).apply()
     fun lastAlive(ctx: Context): Long = prefs(ctx).getLong(KEY_LAST_ALIVE, 0L)
 
     fun runLog(ctx: Context): String? = prefs(ctx).getString(RUNLOG_KEY, null)?.takeIf { it.isNotBlank() }

@@ -146,6 +146,8 @@ class ClickService : AccessibilityService() {
 
     // 화면 터치 감지층 조각들 (addTouchCatchers 참고)
     private val catchers = mutableListOf<View>()
+    /** 감지층을 만들 때의 화면 크기 */
+    private var catcherSize = 0 to 0
     /** 눈 버튼: 마커(매크로 포인트)를 화면에서 숨길지. 앱을 켤 때마다 기본값(보임)으로 시작한다. */
     private var markersHidden = false
     private var eyeBtn: TextView? = null
@@ -469,6 +471,31 @@ class ClickService : AccessibilityService() {
         }
     }
 
+    /** 앱이 지난번에 왜 꺼졌는지 시스템이 남긴 기록을 실행 기록에 옮긴다 (안드로이드 11부터, 한 번씩만). */
+    private fun logLastExit() {
+        if (Build.VERSION.SDK_INT < 30) return
+        try {
+            val am = getSystemService(android.app.ActivityManager::class.java) ?: return
+            val e = am.getHistoricalProcessExitReasons(null, 0, 1).firstOrNull() ?: return
+            if (e.timestamp <= Store.lastExitSeen(this)) return
+            Store.setLastExitSeen(this, e.timestamp)
+            val why = when (e.reason) {
+                android.app.ApplicationExitInfo.REASON_ANR -> "응답 없음(ANR)"
+                android.app.ApplicationExitInfo.REASON_CRASH -> "앱 오류"
+                android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "네이티브 오류"
+                android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "메모리 부족"
+                android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "자원을 너무 많이 써서 시스템이 종료"
+                android.app.ApplicationExitInfo.REASON_SIGNALED -> "시스템이 강제 종료(신호 ${e.status})"
+                android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "사용자·시스템 설정에서 종료"
+                android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "사용자 전환으로 종료"
+                android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "앱이 스스로 종료"
+                else -> "기타(${e.reason})"
+            }
+            val at = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(e.timestamp))
+            runLog("🧾 지난번 꺼진 이유: $why · $at · 메모리 ${e.pss / 1024}/${e.rss / 1024}MB · ${e.description ?: ""}")
+        } catch (_: Throwable) {}
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         installCrashRecorder()
@@ -481,6 +508,7 @@ class ClickService : AccessibilityService() {
                 Store.appendRunLog(this, "⚠ 이전 실행이 정상 정지 없이 끊김(앱 강제종료·메모리 부족·재부팅·시스템 정리 의심). 마지막 생존 신호: $laTxt")
                 Store.markRunning(this, false)
             }
+            logLastExit()
             Store.appendRunLog(this, "🔌 접근성 서비스 연결됨 (앱 v$ver, 안드로이드 ${Build.VERSION.RELEASE}/SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL}, pid ${android.os.Process.myPid()})")
         } catch (_: Throwable) {}
         // 접근성 켤 때 어디서든 예외가 나면 서비스가 죽어 접근성이 자동으로 꺼진다.
@@ -1114,6 +1142,7 @@ class ClickService : AccessibilityService() {
     /** 실행 중 화면이 바뀌면(게임이 켜지며 가로로 도는 등) 누를 위치와 원을 새 화면에 맞춘다. */
     private fun retarget() {
         refreshScreenSize()
+        if (catchers.isNotEmpty() && catcherSize != (screenW to screenH)) addTouchCatchers()
         if (targets.size != config.points.size) return
         val next = Screens.targets(config, Screens.current(this))
         if (next.indices.all { next[it].contentEquals(targets[it]) }) return
@@ -1147,7 +1176,7 @@ class ClickService : AccessibilityService() {
         val sessions = if (running && scheduleSessions.isNotEmpty()) scheduleSessions else config.sessions
         if (settingsOnTop) { v.visibility = View.GONE; return }
         if (recorder != null) { v.visibility = View.GONE; return }
-        val autoOn = if (running) autoPhase != AutoPhase.NONE else !markersHidden && Store.loadAuto(this).enabled
+        val autoOn = if (running) autoPhase != AutoPhase.NONE else !markersHidden && Store.loadAuto(this).activeFor(config.currentMacro)
         if (!markersHidden && autoOn) {
             val a = if (running) auto else Store.loadAuto(this)
             fun line(p: AutoPhase, name: String) = (if (running && autoPhase == p) "▸ " else "   ") + p.label + (if (name.isEmpty()) "" else ": $name")
@@ -1839,7 +1868,9 @@ class ClickService : AccessibilityService() {
     private fun showScheduleDialog(tab: Int = -1) {
         if (running) return
         val c = dialogTheme
+        val current = config.currentMacro
         val a = Store.loadAuto(this)
+        if (a.only.isEmpty() && current.isNotEmpty()) a.only = listOf(current) // 고른 적이 없으면 지금 매크로를 골라 둔다
         var dialog: AlertDialog? = null
 
         // ---- 시간 예약
@@ -1930,11 +1961,43 @@ class ClickService : AccessibilityService() {
             more.forEach { addView(it, Ui.wide(dp(6))) }
         }
         fun regionText() = if (a.hasRegion) "위치 다시 지정 (${a.right - a.left}×${a.bottom - a.top})" else "타이머 위치 지정"
+        // 어떤 매크로에서 타이머를 읽을지
+        fun onlyText() = (if (a.only.isEmpty()) "매크로 고르기" else a.only.joinToString(", ")) + "  ▾"
+        val onlyBtn = Ui.text(c, onlyText(), 14f).apply {
+            background = Ui.ripple(Ui.round(Ui.FIELD, dp(10).toFloat()), dp(10).toFloat())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minHeight = dp(42)
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                val names = Store.macroNames(this@ClickService)
+                if (names.isEmpty()) {
+                    Toast.makeText(this@ClickService, "저장된 매크로가 없습니다. 매크로를 먼저 저장하세요", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                val on = BooleanArray(names.size) { names[it] in a.only }
+                overlayDialog(
+                    AlertDialog.Builder(c).setTitle("타이머를 읽을 매크로")
+                        .setMultiChoiceItems(names.toTypedArray(), on) { _, i, v -> on[i] = v }
+                        .setPositiveButton("확인") { _, _ -> a.only = names.filterIndexed { i, _ -> on[i] }; text = onlyText() }
+                        .setNegativeButton("취소", null)
+                ).show()
+            }
+        }
+        val whenHint = Ui.hint(c, "")
+        fun syncWhen(i: Int) {
+            a.always = i == 1
+            onlyBtn.visibility = if (i == 0) View.VISIBLE else View.GONE
+            whenHint.text = if (i == 0) "이 매크로를 불러온 뒤 ▶을 누를 때만 타이머를 읽습니다. 다른 매크로는 평소처럼 바로 실행됩니다."
+            else "어떤 매크로를 불러왔든 ▶을 누르면 타이머부터 읽습니다."
+        }
+        val whenChips = Ui.Chips(c, listOf("고른 매크로에서만", "항상"), if (a.always) 1 else 0) { syncWhen(it) }
+        syncWhen(whenChips.index)
         val autoTab = Ui.column(c).apply {
             addView(Ui.hint(c, "화면에 있는 타이머 숫자를 앱이 읽어서, 0이 되는 시각에 매크로를 자동으로 실행합니다."))
             if (Build.VERSION.SDK_INT < 30) addView(Ui.hint(c, "처음에 화면 캡처 허용 창이 뜹니다. '다시 표시 안함'이 있으면 켜고 '시작하기'를 누르면 다음부터 묻지 않습니다."))
-            addView(step(1, "타이머 화면까지 가는 매크로", pickerButton(c, none("이동 없음 (항상 보임)"), a.goMacro, "이동 매크로") { a.goMacro = it }))
-            addView(step(2, "타이머 읽기", Ui.button(c, regionText()) {
+            addView(step(1, "타이머를 읽을 때", whenChips.view, onlyBtn, whenHint))
+            addView(step(2, "타이머 화면까지 가는 매크로", pickerButton(c, none("이동 없음 (항상 보임)"), a.goMacro, "이동 매크로") { a.goMacro = it }))
+            addView(step(3, "타이머 읽기", Ui.button(c, regionText()) {
                 readAuto()?.let { Toast.makeText(this@ClickService, it, Toast.LENGTH_LONG).show(); return@button }
                 Store.saveAuto(this@ClickService, a)
                 dialog?.dismiss()
@@ -1943,9 +2006,9 @@ class ClickService : AccessibilityService() {
                 addView(Ui.text(c, "12:30 처럼 두 칸이면", 14f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 addView(hm.view, LinearLayout.LayoutParams(dp(140), LinearLayout.LayoutParams.WRAP_CONTENT))
             }, Ui.stepRow(c, "화면 뜨는 시간 (초)", settle, 1, 0, 120), Ui.stepRow(c, "못 읽으면 재시도 (번)", retries, 1, 0, 1000)))
-            addView(step(3, "원래 화면으로 돌아오는 매크로", pickerButton(c, none("복귀 없음"), a.backMacro, "복귀 매크로") { a.backMacro = it }))
-            addView(step(4, "기다리는 동안 돌릴 매크로", pickerButton(c, none("가만히 대기"), a.idleMacro, "대기 중 매크로") { a.idleMacro = it }))
-            addView(step(5, "시간이 되면 실행할 매크로", pickerButton(c, none("선택하세요"), a.mainMacro, "본 매크로") { a.mainMacro = it },
+            addView(step(4, "원래 화면으로 돌아오는 매크로", pickerButton(c, none("복귀 없음"), a.backMacro, "복귀 매크로") { a.backMacro = it }))
+            addView(step(5, "기다리는 동안 돌릴 매크로", pickerButton(c, none("가만히 대기"), a.idleMacro, "대기 중 매크로") { a.idleMacro = it }))
+            addView(step(6, "시간이 되면 실행할 매크로", pickerButton(c, none("선택하세요"), a.mainMacro, "본 매크로") { a.mainMacro = it },
                 Ui.stepRow(c, "반복 (회)", mainRep, 1, 1), Ui.stepRow(c, "시작 보정 (초)\n-1 = 1초 먼저", offset, 1, -3600, 3600)))
             addView(loopRow)
             addView(Ui.button(c, "이동부터 읽기까지 시험하기") {
@@ -1961,7 +2024,7 @@ class ClickService : AccessibilityService() {
             timeTab.visibility = if (i == 0) View.VISIBLE else View.GONE
             autoTab.visibility = if (i == 1) View.VISIBLE else View.GONE
         }
-        val tabs = Ui.Chips(c, listOf("시간 예약", "타이머 자동"), if (tab >= 0) tab else if (a.enabled) 1 else 0) { sync(it) }
+        val tabs = Ui.Chips(c, listOf("시간 예약", "타이머 자동"), if (tab >= 0) tab else if (a.activeFor(current)) 1 else 0) { sync(it) }
         sync(tabs.index)
         val box = Ui.column(c).apply {
             addView(tabs.view, Ui.wide(dp(4)))
@@ -1978,17 +2041,22 @@ class ClickService : AccessibilityService() {
                 ka == null || ka < 0 -> "유지 탭 간격은 0 이상으로 입력하세요"
                 tabs.index == 0 && list.any { it == null } -> "시간은 0 이상, 횟수는 1 이상으로 입력하세요"
                 tabs.index == 1 && autoErr != null -> autoErr
+                tabs.index == 1 && !a.always && a.only.none { it in Store.macroNames(this) } -> "타이머를 읽을 매크로를 고르세요"
                 tabs.index == 1 && !a.hasRegion -> "타이머 위치를 먼저 지정하세요"
                 tabs.index == 1 && a.mainMacro.isEmpty() -> "시간이 되면 실행할 매크로를 고르세요"
                 else -> {
-                    a.enabled = tabs.index == 1
+                    if (tabs.index == 1) a.enabled = true else a.turnOffFor(current)
                     Store.saveAuto(this, a)
                     config.endMacro = "" // 종료 매크로 기능 제거: 예약 저장 시 항상 비운다
                     if (list.none { it == null }) config.sessions = Store.sortSessions(list.filterNotNull())
                     config.keepAliveSec = ka
                     saveConfig()
                     rebuildMarkers()
-                    Toast.makeText(this, if (a.enabled) "타이머 자동을 켰습니다. ▶로 시작하세요" else sessionSummary(config.sessions), Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, when {
+                        tabs.index == 0 -> sessionSummary(config.sessions)
+                        a.activeFor(config.currentMacro) -> "타이머 자동을 켰습니다. ▶로 시작하세요"
+                        else -> "저장했습니다. '${a.only.joinToString(", ")}' 매크로를 불러온 뒤 ▶을 누르면 타이머를 읽습니다"
+                    }, Toast.LENGTH_LONG).show()
                     null
                 }
             }
@@ -2356,6 +2424,7 @@ class ClickService : AccessibilityService() {
                         saveConfig()
                         Store.saveMacro(this, name, config)
                         updateInfo()
+                        applyMarkerVisibility() // 이름에 따라 타이머 자동 안내가 달라진다
                         Toast.makeText(
                             this, if (existed) "'$name' 덮어써서 저장했습니다" else "'$name' 저장했습니다",
                             Toast.LENGTH_SHORT,
@@ -2401,6 +2470,7 @@ class ClickService : AccessibilityService() {
                         config.currentMacro = ""
                         saveConfig()
                         updateInfo()
+                        applyMarkerVisibility()
                     }
                     Toast.makeText(this, "'$name' 삭제했습니다", Toast.LENGTH_SHORT).show()
                     refresh()
@@ -2489,7 +2559,7 @@ class ClickService : AccessibilityService() {
             refreshLicense { if (License.isApproved(this)) Toast.makeText(this, "승인되었습니다. ▶를 다시 누르세요", Toast.LENGTH_LONG).show() }
             return
         }
-        if (plan == null && Store.loadAuto(this).enabled) { startAuto(test = false); return }
+        if (plan == null && Store.loadAuto(this).activeFor(config.currentMacro)) { startAuto(test = false); return }
         // 현재 매크로에 포인트가 없어도, 예약 세션이 저장된 다른 매크로를 불러오게 돼 있으면 실행할 수 있다
         // (매크로 목록 읽기는 느릴 수 있어 포인트가 없을 때만 확인한다)
         val sessions = plan?.sessions ?: config.sessions
@@ -3264,9 +3334,11 @@ class ClickService : AccessibilityService() {
             holes.add(intArrayOf(panelParams.x - dp(4), panelParams.y - dp(4),
                 panelParams.x + pw + dp(4), panelParams.y + ph + dp(4)))
         }
-        val dm = resources.displayMetrics
-        val big = maxOf(dm.widthPixels, dm.heightPixels) * 3
-        for (r in coverRects(holes, -big, -big, big, big)) {
+        // 투명해도 창 크기만큼 그래픽 메모리를 쓴다. 화면보다 크게 덮으면(예전엔 사방 3배) 수백 MB가 잡혀
+        // 시작이 늦어지고 앱이 강제 종료될 수 있으므로 화면 크기에 딱 맞춘다. 회전하면 retarget 이 다시 만든다.
+        refreshScreenSize()
+        catcherSize = screenW to screenH
+        for (r in coverRects(holes, 0, 0, screenW, screenH)) {
             val view = View(this)
             if (config.stopMode == StopMode.LONG_PRESS) {
                 val slop = ViewConfiguration.get(this).scaledTouchSlop
