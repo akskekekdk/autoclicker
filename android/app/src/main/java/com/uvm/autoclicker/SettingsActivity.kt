@@ -360,6 +360,15 @@ class SettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         instance = this
+        refresh()
+    }
+
+    /** 패널에서 설정이 바뀌었을 때 호출. 여기서 입력 중인 내용이 없을 때만 새 값으로 다시 그린다. */
+    fun refreshIfClean() {
+        if (formState() == savedForm) refresh()
+    }
+
+    private fun refresh() {
         config = Store.load(this)
         repeatEdit.setText(config.repeat.toString())
         loopDelayEdit.setText(config.loopDelayMs.toString())

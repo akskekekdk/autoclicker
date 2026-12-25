@@ -392,6 +392,8 @@ class ClickService : AccessibilityService() {
     private var timerEnd = LongArray(0)
     /** 지금 실행 중인 예약 포인트 (-1 = 기본 순서 실행 중) */
     private var activeTimed = -1
+    /** 긴 대기 중에 예약 포인트가 끼어들었을 때, 기본 순서를 다시 이어갈 시각 (uptime) */
+    private var mainResumeAt = 0L
     /** 지금 예약 포인트를 몇 번 터치했는지 */
     private var timedRepeat = 0
     private var wakeLock: PowerManager.WakeLock? = null
@@ -559,7 +561,7 @@ class ClickService : AccessibilityService() {
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(volumeReceiver) } catch (_: Exception) {}
         hideRunNotification()
-        if (::wm.isInitialized) hidePanel()
+        try { if (::wm.isInitialized) hidePanel() } catch (_: Exception) {}
         instance = null
         super.onDestroy()
     }
@@ -597,10 +599,43 @@ class ClickService : AccessibilityService() {
         if (running) return -1
         val moved = Store.clampToScreen(this, config)
         if (moved > 0) {
-            Store.save(this, config)
+            saveConfig()
             if (panel != null) rebuildMarkers()
         }
         return moved
+    }
+
+    /** 현재 설정을 저장하고, 설정창이 떠 있으면 새 값으로 다시 그린다 (옛 입력값으로 되덮지 않게). */
+    private fun saveConfig() {
+        Store.save(this, config)
+        SettingsActivity.instance?.refreshIfClean()
+    }
+
+    /** 실행 중 패널 크기·위치가 바뀌면 감지층의 패널 구멍도 다시 맞춘다. 안 그러면 패널 버튼을 눌러도 '화면 터치'로 정지된다. */
+    private fun refreshTouchCatchers() {
+        if (panel == null) return
+        expandedView.post { if (running && catchers.isNotEmpty()) addTouchCatchers() }
+    }
+
+    // 화면을 돌리면 패널이 화면 밖에 남아 안 보일 수 있다: 방향마다 위치를 따로 기억하고 화면 안으로 맞춘다
+    private var lastOrientation = 0
+    private val panelPos = HashMap<Int, Pair<Int, Int>>()
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val o = newConfig.orientation
+        if (o == lastOrientation) return
+        val prev = lastOrientation
+        lastOrientation = o
+        val v = panel ?: return
+        if (prev != 0) panelPos[prev] = panelParams.x to panelParams.y
+        val (px, py) = panelPos[o] ?: (panelParams.x to panelParams.y)
+        val dm = resources.displayMetrics
+        panelParams.x = px.coerceIn(0, (dm.widthPixels - v.width).coerceAtLeast(0))
+        panelParams.y = py.coerceIn(0, (dm.heightPixels - v.height).coerceAtLeast(0))
+        try { wm.updateViewLayout(v, panelParams) } catch (_: Exception) {}
+        positionScheduleView()
+        positionMemView()
+        refreshTouchCatchers()
     }
 
     // ------------------------------------------------------------- overlays
@@ -765,7 +800,8 @@ class ClickService : AccessibilityService() {
 
         panelParams = overlayParams(0, resources.displayMetrics.heightPixels / 4)
         // 패널을 끌면 예약 목록 오버레이도 같이 따라오게 한다
-        makeDraggable(handle, expandedView, panelParams, onMove = { positionScheduleView(); positionMemView() })
+        lastOrientation = resources.configuration.orientation
+        makeDraggable(handle, expandedView, panelParams, onDragEnd = { refreshTouchCatchers() }, onMove = { positionScheduleView(); positionMemView() })
         applyPanelOrientation()
         wm.addView(expandedView, panelParams)
         panel = expandedView
@@ -796,6 +832,7 @@ class ClickService : AccessibilityService() {
             panelParams.y = panelParams.y.coerceIn(0, (dm.heightPixels - expandedView.height).coerceAtLeast(0))
             if (panel != null) wm.updateViewLayout(expandedView, panelParams)
             positionScheduleView()
+            refreshTouchCatchers()
         }
     }
 
@@ -837,6 +874,7 @@ class ClickService : AccessibilityService() {
         }
         foldBtn.text = if (value) buttonText("▼", "펼치기") else buttonText("▲", "접기")
         applyMarkerVisibility()
+        refreshTouchCatchers()
     }
 
     /** 눈 버튼: 마커(매크로 포인트)를 보이기/숨기기 토글. 실행 중에도 쓸 수 있다. */
@@ -875,7 +913,7 @@ class ClickService : AccessibilityService() {
             val timeStr = if (running && i < sessionFireAt.size) {
                 val rem = sessionFireAt[i] - now
                 when {
-                    i == sessionIdx -> "실행 중"
+                    i == sessionIdx && startAt == 0L -> "실행 중"
                     rem > 0 -> "${formatSec(((rem + 999) / 1000).toInt())} 뒤"
                     else -> "완료"
                 }
@@ -1059,7 +1097,7 @@ class ClickService : AccessibilityService() {
         config.points.clear()
         config.points.addAll(newList)
         resequenceOrder.clear()
-        Store.save(this, config)
+        saveConfig()
         rebuildMarkers()
         Toast.makeText(this, "순서를 바꿨습니다", Toast.LENGTH_SHORT).show()
     }
@@ -1216,7 +1254,7 @@ class ClickService : AccessibilityService() {
             config.points.removeAt(curIndex)
             config.points.add(j, point)
             curIndex = j
-            Store.save(this, config)
+            saveConfig()
             rebuildMarkers()
             orderLabel.text = "순서: ${curIndex + 1}번 / 전체 ${config.points.size}개"
             dialogRef?.setTitle("${curIndex + 1}번 포인트")
@@ -1231,7 +1269,7 @@ class ClickService : AccessibilityService() {
                 setOnClickListener {
                     if (curIndex in config.points.indices) {
                         pushDeleted(curIndex, config.points.removeAt(curIndex))
-                        Store.save(this@ClickService, config)
+                        saveConfig()
                         rebuildMarkers()
                         Toast.makeText(this@ClickService, "삭제됨 (－ 길게 누르면 되돌리기)", Toast.LENGTH_SHORT).show()
                     }
@@ -1263,7 +1301,7 @@ class ClickService : AccessibilityService() {
         val apply = { delay: Long, taps: Int ->
             point.delayMs = delay
             point.taps = taps
-            Store.save(this, config)
+            saveConfig()
             rebuildMarkers() // 그룹을 바꾸면 이웃 번호도 바뀌므로 전체를 다시 그린다
         }
         val dialog = AlertDialog.Builder(theme)
@@ -1380,7 +1418,7 @@ class ClickService : AccessibilityService() {
             config.points[i].x = m.params.x + markerPx / 2
             config.points[i].y = m.params.y + markerPx / 2
         }
-        Store.save(this, config)
+        saveConfig()
     }
 
     private fun setMarkersTouchable(touchable: Boolean) {
@@ -1438,7 +1476,7 @@ class ClickService : AccessibilityService() {
                 randomPercent = last.randomPercent,
             ) else ClickPoint(x, y, config.defaultDelayMs)
         )
-        Store.save(this, config)
+        saveConfig()
         rebuildMarkers()
     }
 
@@ -1446,7 +1484,7 @@ class ClickService : AccessibilityService() {
         if (running || config.points.isEmpty()) return
         val i = config.points.lastIndex
         pushDeleted(i, config.points.removeAt(i))
-        Store.save(this, config)
+        saveConfig()
         rebuildMarkers()
         Toast.makeText(this, "삭제됨 (－ 길게 누르면 되돌리기)", Toast.LENGTH_SHORT).show()
     }
@@ -1466,7 +1504,7 @@ class ClickService : AccessibilityService() {
         }
         val (index, point) = last
         config.points.add(index.coerceIn(0, config.points.size), point)
-        Store.save(this, config)
+        saveConfig()
         rebuildMarkers()
         Toast.makeText(this, "되돌렸습니다", Toast.LENGTH_SHORT).show()
     }
@@ -1530,7 +1568,7 @@ class ClickService : AccessibilityService() {
                     } else {
                         config.repeat = rp
                         config.maxRunSeconds = h * 3600 + m * 60 + s
-                        Store.save(this, config)
+                        saveConfig()
                         val msg = when {
                             config.maxRunSeconds > 0 -> "${h}시 ${m}분 ${s}초 동안 반복"
                             rp == 0 -> "무한 반복"
@@ -1658,9 +1696,11 @@ class ClickService : AccessibilityService() {
                     config.endMacro = "" // 종료 매크로 기능 제거: 예약 저장 시 항상 비운다
                     config.sessions = newSessions
                     config.keepAliveSec = ka
-                    Store.save(this, config)
+                    saveConfig()
                     rebuildMarkers()
-                    val msg = if (newSessions.isEmpty()) "예약을 비웠습니다 (바로 실행)"
+                    val sameTime = newSessions.groupBy { it.startSec }.any { it.value.size > 1 }
+                    val msg = if (sameTime) "저장했습니다. 단, 시작 시간이 같은 예약은 마지막 것만 실행됩니다 — 시간을 다르게 정하세요"
+                    else if (newSessions.isEmpty()) "예약을 비웠습니다 (바로 실행)"
                     else "예약 ${newSessions.size}개 저장 — ▶로 시작"
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
@@ -1974,7 +2014,7 @@ class ClickService : AccessibilityService() {
                     } else {
                         val existed = name in Store.macroNames(this)
                         config.currentMacro = name
-                        Store.save(this, config)
+                        saveConfig()
                         Store.saveMacro(this, name, config)
                         updateInfo()
                         Toast.makeText(
@@ -1997,7 +2037,8 @@ class ClickService : AccessibilityService() {
             Toast.makeText(this, "'$name'을(를) 불러오지 못했습니다", Toast.LENGTH_SHORT).show()
             return
         }
-        Store.save(this, config)
+        deletedStack.clear() // 다른 매크로에서 지운 포인트가 이 매크로로 되살아나지 않게
+        saveConfig()
         rebuildMarkers()
         val moved = Store.lastClampedCount
         Toast.makeText(
@@ -2016,7 +2057,7 @@ class ClickService : AccessibilityService() {
                     Store.deleteMacro(this, name)
                     if (config.currentMacro == name) {
                         config.currentMacro = ""
-                        Store.save(this, config)
+                        saveConfig()
                         updateInfo()
                     }
                     Toast.makeText(this, "'$name' 삭제했습니다", Toast.LENGTH_SHORT).show()
@@ -2239,6 +2280,8 @@ class ClickService : AccessibilityService() {
                 c.startDelaySec = 0
                 config = c
             } else {
+                runLog("⚠ 예약 매크로 '${s.macro}'이(가) 없어 현재 매크로로 대신 실행")
+                Toast.makeText(this, "예약 매크로 '${s.macro}'을(를) 찾을 수 없어 현재 매크로를 실행합니다", Toast.LENGTH_LONG).show()
                 config = base
             }
         } else {
@@ -2383,6 +2426,7 @@ class ClickService : AccessibilityService() {
         index = 0
         tapRepeat = 0
         pointStartAt = 0L
+        mainResumeAt = 0L
         cycle = 0
         mainIdx = config.points.indices.filter { !config.points[it].scheduled && !config.points[it].ending }
         endingIdx = config.points.indices.filter { config.points[it].ending && !config.points[it].scheduled }
@@ -2738,7 +2782,9 @@ class ClickService : AccessibilityService() {
             val groupRep = head.groupRepeat.coerceAtLeast(1)
             // 포인트를 2개 이상 묶었거나(size>1), 한 포인트라도 묶음 반복이 2 이상이면 묶음으로 본다
             if (size > 1 || groupRep > 1) {
-                val block = (i until minOf(i + size, from.size)).map { from[it] }
+                // 화면의 묶음 번호(머리 번호부터 size개)와 같게 고른다. 묶음 안에 예약·종결 포인트가 있으면
+                // 그것만 빠지고, 묶음 밖의 다음 포인트를 대신 끌어오지 않는다.
+                val block = from.subList(i, from.size).takeWhile { it < headPi + size }
                 gid++
                 // 묶음을 groupRep번 반복한다. 머리를 포함한 각 포인트는 자기 확률로 터치 여부를 따로 정한다.
                 repeat(groupRep) {
@@ -2777,7 +2823,8 @@ class ClickService : AccessibilityService() {
         if (pct <= 0 || ms <= 0) return ms
         val d = ms * pct / 100
         if (d <= 0) return ms
-        return (ms - d + Random.nextLong(2 * d + 1)).coerceAtLeast(0)
+        // 0이 되면 앞뒤 터치가 맞붙어 두 손가락 터치로 인식될 수 있으므로 최소 1ms
+        return (ms - d + Random.nextLong(2 * d + 1)).coerceAtLeast(1)
     }
 
     /**
@@ -2804,6 +2851,14 @@ class ClickService : AccessibilityService() {
             }
             return
         }
+        if (activeTimed < 0 && mainResumeAt > now) {
+            // 앞 포인트의 대기 시간이 아직 남았다: 끝날 때 또는 다음 예약 포인트 시각까지 기다린다
+            val wake = minOf(mainResumeAt, timerNext.minOrNull() ?: Long.MAX_VALUE)
+            handler.postDelayed({
+                if (running && epoch == runEpoch && seq == batchSeq) dispatchBatch()
+            }, wake - now)
+            return
+        }
         val wantStrokes = if (config.maxSpeed) MAX_BATCH_STROKES_FAST else MAX_BATCH_STROKES
         val maxStrokes = minOf(wantStrokes, GestureDescription.getMaxStrokeCount())
         val windowMs = if (config.maxSpeed) BATCH_WINDOW_FAST_MS else BATCH_WINDOW_MS
@@ -2823,6 +2878,8 @@ class ClickService : AccessibilityService() {
         while (strokes < maxStrokes && (steps == 0 || t <= windowMs)) {
             // 예약 포인트만 있는 매크로에서 예약 실행이 끝나면 묶음을 마친다
             if (activeTimed < 0 && mainIdx.isEmpty() && !endingPass) break
+            // 예약 포인트를 마쳤지만 기본 순서의 남은 대기 시간이 있으면 묶음을 마치고 기다린다
+            if (activeTimed < 0 && steps > 0 && mainResumeAt > now + t) break
             // 이번 바퀴에 실행할 게 하나도 없으면(그룹이 모두 건너뜀 등) 바퀴만 넘긴다
             if (activeTimed < 0 && cycleSteps.isEmpty()) {
                 cycle++
@@ -2956,6 +3013,16 @@ class ClickService : AccessibilityService() {
             }
             t += duration + gap
             if (finished) break
+            // 긴 대기 중에 예약 포인트 시각이 오면, 대기를 거기서 나눠 제때 실행하고 나머지 대기는 그 뒤에 이어간다
+            // (예전에는 대기가 다 끝난 뒤에야 밀린 예약이 한꺼번에 실행됐다)
+            if (!timed && gap > 100) {
+                val nextTimer = timerNext.minOrNull() ?: Long.MAX_VALUE
+                if (nextTimer < now + t) {
+                    mainResumeAt = now + t
+                    t = maxOf(t - gap + MIN_DISTINCT_TAP_MS, nextTimer - now)
+                    break
+                }
+            }
             // 밀기를 넣었으면 여기서 묶음을 끝내 단독으로 보낸다
             if (point.action != Action.TAP) break
             // 다른 위치의 포인트로 넘어가면 여기서 묶음을 끊어 이 터치를 단독 제스처로 보낸다
