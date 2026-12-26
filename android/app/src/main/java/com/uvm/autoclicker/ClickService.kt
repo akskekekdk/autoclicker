@@ -920,6 +920,12 @@ class ClickService : AccessibilityService() {
         }
         scheduleView = schedView
         orientBtn = panelButton(R.drawable.ic_rotate, "가로로") { togglePanelOrientation() }
+        timerBtn = panelButton(R.drawable.ic_clock, "타이머") { toggleTimers() }
+        syncTimerBtn()
+        // 눈 버튼처럼 실행 중에는 누르는 순간 처리해 '화면 터치 정지'로 새지 않게 한다
+        timerBtn.setOnTouchListener { _, e ->
+            if (running && e.actionMasked == MotionEvent.ACTION_DOWN) { toggleTimers(); true } else false
+        }
         foldBtn = panelButton(R.drawable.ic_up, "접기") { setMinimized(!minimized) }
         val eye = panelButton(R.drawable.ic_eye, "숨기기") { toggleMarkersHidden() }
         eyeBtn = eye
@@ -949,6 +955,7 @@ class ClickService : AccessibilityService() {
             panelButton(R.drawable.ic_repeat, "반복") { showRepeatDialog() },
             panelButton(R.drawable.ic_record, "녹화") { startRecording() },
             panelButton(R.drawable.ic_tune, "설정") { openSettings() },
+            timerBtn,
             orientBtn,
             panelButton(R.drawable.ic_close, "닫기") { hidePanel() },
         ).forEach { moreGroup.addView(it) }
@@ -999,6 +1006,29 @@ class ClickService : AccessibilityService() {
             positionMemView()
             refreshTouchCatchers()
         }
+    }
+
+    private lateinit var timerBtn: TextView
+
+    private fun syncTimerBtn() {
+        setBtn(timerBtn, R.drawable.ic_clock, if (config.showTimers) "시간숨김" else "시간보임")
+        timerBtn.alpha = if (config.showTimers) 1f else 0.6f
+    }
+
+    /** 타이머 자동 안내와 남은 시간을 보이기/숨기기. 실행 중에도 쓸 수 있고, 매크로를 바꿔도 유지된다. */
+    private fun toggleTimers() {
+        val own = savedConfig ?: baseConfig ?: config
+        config.showTimers = !config.showTimers
+        own.showTimers = config.showTimers
+        Store.save(this, own)
+        syncTimerBtn()
+        updateInfo()
+        updateScheduleView()
+        Toast.makeText(this, when {
+            !config.showTimers -> "타이머 표시를 숨겼습니다 (타이머 기능은 그대로 동작합니다)"
+            !running && !config.auto.enabled -> "타이머 표시를 켰습니다. 타이머 자동을 쓰는 매크로에서 보입니다"
+            else -> "타이머 표시를 켰습니다"
+        }, Toast.LENGTH_SHORT).show()
     }
 
     private fun togglePanelOrientation() {
@@ -1217,9 +1247,11 @@ class ClickService : AccessibilityService() {
         // 실행 중에는 config가 세션 매크로로 바뀌어 config.sessions가 비므로, 시작 때 고정한 목록을 쓴다.
         val sessions = if (running && scheduleSessions.isNotEmpty()) scheduleSessions else config.sessions
         if (settingsOnTop) { v.visibility = View.GONE; return }
-        if (recorder != null) { v.visibility = View.GONE; return }
-        val autoOn = if (running) autoPhase != AutoPhase.NONE else !markersHidden && config.auto.enabled
-        if (!markersHidden && autoOn) {
+        if (recorder != null || regionPicker != null) { v.visibility = View.GONE; return }
+        val autoOn = if (running) autoPhase != AutoPhase.NONE else config.auto.enabled
+        if (autoOn) {
+            // 원을 숨겨도 타이머는 따로 볼 수 있게, 눈 버튼이 아니라 '시간숨김' 버튼만 따른다
+            if (!config.showTimers) { v.visibility = View.GONE; return }
             val a = if (running) auto else config.auto
             fun line(p: AutoPhase, name: String) = (if (running && autoPhase == p) "▸ " else "   ") + p.label + (if (name.isEmpty()) "" else ": $name")
             v.text = listOfNotNull(
@@ -1739,11 +1771,12 @@ class ClickService : AccessibilityService() {
         val newInfo = if (running && startAt > 0) {
             val sec = ((startAt - SystemClock.uptimeMillis()).coerceAtLeast(0) + 999) / 1000
             val head = when {
+                autoPhase != AutoPhase.NONE && !config.showTimers -> null
                 autoPhase != AutoPhase.NONE -> "본 매크로"
                 scheduleSessions.isNotEmpty() -> "${sessionFireAt.indexOfFirst { it == startAt } + 1}번까지"
                 else -> "시작까지"
             }
-            "$head\n${formatSec(sec.toInt())}"
+            if (head == null) "대기 중" else "$head\n${formatSec(sec.toInt())}"
         } else if (running) {
             val total = if (activeRepeat == 0) "∞" else activeRepeat.toString()
             val left = if (runEndAt > 0) {
@@ -1752,7 +1785,7 @@ class ClickService : AccessibilityService() {
             } else {
                 ""
             }
-            val autoLeft = if (autoFireAt > 0L) "\n" + Ui.hms((autoFireAt - SystemClock.uptimeMillis() + 999) / 1000) else ""
+            val autoLeft = if (autoFireAt > 0L && config.showTimers) "\n" + Ui.hms((autoFireAt - SystemClock.uptimeMillis() + 999) / 1000) else ""
             if (autoPhase == AutoPhase.READ) "타이머\n읽는 중" else "${cycle + 1}/$total$left$autoLeft"
         } else {
             val name = config.currentMacro.let { if (it.length > 6) it.take(5) + "…" else it }

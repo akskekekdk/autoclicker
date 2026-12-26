@@ -131,6 +131,8 @@ data class Config(
     var dimWhileWaiting: Boolean = false,
     /** 앱이 갑자기 죽었다가 다시 켜지면 남은 예약을 이어서 실행할지 */
     var autoResume: Boolean = true,
+    /** 패널 옆에 타이머 자동 안내와 남은 시간을 보여줄지 (패널의 시간숨김 버튼) */
+    var showTimers: Boolean = true,
     /** 이 매크로의 타이머 자동 세팅 (매크로마다 따로 저장된다) */
     var auto: AutoTimer = AutoTimer(),
 ) {
@@ -810,6 +812,7 @@ object Store {
             highlightOffApplied = o.optBoolean("highlightOffApplied", false),
             dimWhileWaiting = o.optBoolean("dimWhileWaiting", false),
             autoResume = o.optBoolean("autoResume", true),
+            showTimers = o.optBoolean("showTimers", true),
             auto = o.optJSONObject("auto")?.let { AutoTimer.fromJson(it) } ?: AutoTimer(),
         ).apply {
             // 예전 앱을 거치며 screenW/H 만 바뀐 기록이면 spec 은 낡은 값이라 쓰지 않는다
@@ -866,6 +869,7 @@ object Store {
             .put("highlightOffApplied", cfg.highlightOffApplied)
             .put("dimWhileWaiting", cfg.dimWhileWaiting)
             .put("autoResume", cfg.autoResume)
+            .put("showTimers", cfg.showTimers)
             .put("auto", cfg.auto.toJson())
     }
 }
