@@ -204,6 +204,10 @@ class SettingsActivity : Activity() {
                     "원 색: 빨강 = 순서대로, 파랑·초록 = 예약·실행 중, 검정 = 종결 동작"
             ))
         }
+        card("문제가 생겼을 때").apply {
+            addView(hint("패널이 저절로 꺼지거나 멈추거나 느리면, 그 일이 생긴 뒤에 눌러 복사해서 보내 주세요."))
+            addView(button("디버깅 로그 복사", 1) { copy("debug", DebugInfo.text(this@SettingsActivity), "디버깅 로그를 복사했습니다") }, Ui.wide(dp(8)))
+        }
     }
 
     private fun buildRun() {

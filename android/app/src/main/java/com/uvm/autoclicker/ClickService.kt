@@ -17,6 +17,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.text.InputType
 import android.graphics.Rect
+import android.graphics.Region
 import android.text.SpannableString
 import android.text.style.RelativeSizeSpan
 import android.view.inputmethod.EditorInfo
@@ -64,6 +65,11 @@ class ClickService : AccessibilityService() {
         private const val ACTION_STOP = "com.uvm.autoclicker.STOP"
         /** 터치 감지층에서 터치 위치마다 비워 두는 구멍 크기 */
         private const val HOLE_DP = 24
+        /** 화면 전체 감지층을 만든 뒤 터치를 받기 시작할 때까지 */
+        private const val CATCHER_ON_MS = 60L
+        private const val MAX_CATCHERS = 40
+        /** 화면 작업이 이보다 오래 걸리면 실행 기록에 남긴다 */
+        private const val SLOW_UI_MS = 300L
         /** 한 제스처로 묶어 보내는 터치 수와 묶음 길이 상한 (정지 반응 속도와의 균형) */
         private const val MAX_BATCH_STROKES = 5
         private const val BATCH_WINDOW_MS = 80L
@@ -121,7 +127,11 @@ class ClickService : AccessibilityService() {
         private const val AUTO_PEEK_GAP_MS = 30_000L
     }
 
-    private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
+    /** params 는 화면에서의 위치. touch 는 TouchRegion 을 못 쓰는 기기에서 누르기를 받는 투명한 창 */
+    private class Marker(val view: TextView, val params: WindowManager.LayoutParams, val touch: View?)
+    /** 모든 원을 함께 그리는 창. 원마다 창을 만들면 수십 개일 때 하나씩 늦게 나타난다 */
+    private var board: FrameLayout? = null
+    private var boardParams: WindowManager.LayoutParams? = null
 
     lateinit var wm: WindowManager
         private set
@@ -711,6 +721,22 @@ class ClickService : AccessibilityService() {
         return false
     }
 
+    /** 메모리가 모자라 앱이 꺼지기 직전인지 기록한다 (패널이 저절로 꺼지는 원인 확인용) */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        @Suppress("DEPRECATION")
+        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && level != android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) return
+        val now = SystemClock.uptimeMillis()
+        if (lastTrimAt != 0L && now - lastTrimAt < 60_000L) return
+        lastTrimAt = now
+        runLog("⚠ 기기 메모리 부족 신호($level) ${memDetail()}")
+    }
+    private var lastTrimAt = 0L
+
+    /** 설정의 '디버깅 로그 복사'에 넣는 지금 상태 */
+    fun debugState(): String =
+        "패널=${if (panel == null) "꺼짐" else if (panel?.visibility == View.VISIBLE) "보임" else "숨김"} 원=${if (markersHidden) "숨김" else "보임"} 실행 중=$running 타이머 단계=$autoPhase\n${memDetail()}"
+
     override fun onUnbind(intent: Intent?): Boolean {
         Store.appendRunLog(this, "🔌 접근성 서비스 연결 해제됨(onUnbind) — 접근성이 꺼졌거나 시스템이 끊음")
         return super.onUnbind(intent)
@@ -733,6 +759,7 @@ class ClickService : AccessibilityService() {
 
     fun showPanel() {
         if (panel != null) return
+        runLog("▣ 패널 켬 (포인트 ${config.points.size}개)")
         buildPanel()
         addBarProbes()
         Store.fitToScreen(this, config)
@@ -741,10 +768,12 @@ class ClickService : AccessibilityService() {
     }
 
     fun hidePanel() {
+        if (panel != null) runLog("▢ 패널 끔")
         stop()
         recorder?.close(null)
         regionPicker?.close(null)
         removeMarkers()
+        removeBoard()
         scheduleView?.let { v -> try { wm.removeView(v) } catch (_: Exception) {} }
         scheduleView = null
         scheduleParams = null
@@ -835,6 +864,7 @@ class ClickService : AccessibilityService() {
         onTap: () -> Unit = {},
         onDragEnd: () -> Unit = {},
         onMove: () -> Unit = {},
+        place: () -> Unit = { wm.updateViewLayout(window, params) },
     ) {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         var downX = 0f
@@ -856,7 +886,7 @@ class ClickService : AccessibilityService() {
                     if (dragging) {
                         params.x = startX + dx.toInt()
                         params.y = startY + dy.toInt()
-                        wm.updateViewLayout(window, params)
+                        place()
                         onMove()
                     }
                 }
@@ -1104,7 +1134,7 @@ class ClickService : AccessibilityService() {
     private fun startRecording() {
         if (running || recorder != null) return
         panel?.visibility = View.GONE
-        markers.forEach { it.view.visibility = View.GONE }
+        setMarkersVisibility(View.GONE)
         scheduleView?.visibility = View.GONE
         Toast.makeText(this, "평소처럼 화면을 누르세요. 한 번 누르고 게임이 반응한 뒤 다음을 누르면 정확합니다", Toast.LENGTH_LONG).show()
         recorder = Recorder(this) { points ->
@@ -1230,12 +1260,12 @@ class ClickService : AccessibilityService() {
         dialogs.removeAll { it.get()?.isShowing != true }
         if (dialogs.isNotEmpty() || recorder != null || regionPicker != null) { screenChanged(); return }
         measureBars()
-        if (running) retarget() else if (Store.fitToScreen(this, config).moved) rebuildMarkers()
+        if (running) retarget() else if (Store.fitToScreen(this, config).moved) rebuildMarkers() else fitBoard()
     }
 
     /** 실행 중 화면이 바뀌면(게임이 켜지며 가로로 도는 등) 누를 위치와 원을 새 화면에 맞춘다. */
     private fun retarget() {
-        refreshScreenSize()
+        fitBoard()
         if (catchers.isNotEmpty() && catcherSize != (screenW to screenH)) addTouchCatchers()
         if (targets.size != config.points.size) return
         val next = Screens.targets(config, Screens.current(this))
@@ -1245,7 +1275,7 @@ class ClickService : AccessibilityService() {
             val t = next.getOrNull(i) ?: return@forEachIndexed
             m.params.x = t[0].toInt() - markerPx / 2
             m.params.y = t[1].toInt() - markerPx / 2
-            try { wm.updateViewLayout(m.view, m.params) } catch (_: Exception) {}
+            placeMarker(m)
         }
         runLog("화면이 바뀌어 누를 위치를 맞춤 (${Screens.current(this).label()})")
         if (catchers.isNotEmpty()) addTouchCatchers()
@@ -1257,10 +1287,12 @@ class ClickService : AccessibilityService() {
         val visible = !markersHidden && !settingsOnTop
         eyeBtn?.let { if (visible) setBtn(it, R.drawable.ic_eye, "숨기기") else setBtn(it, R.drawable.ic_eye_off, "보이기") }
         val covered = editDialog?.isShowing == true && markersOverEdit
-        markers.forEach { it.view.visibility = if (visible && !covered) View.VISIBLE else View.GONE }
+        setMarkersVisibility(if (visible && !covered) View.VISIBLE else View.GONE)
         // 미리보기는 정지 상태에서 패널이 펼쳐져 있고, 숨기지 않았을 때만 보인다
         val pv = !running && !minimized && visible
         previewMarkers.forEach { it.visibility = if (pv) View.VISIBLE else View.GONE }
+        val any = (visible && !covered && markers.isNotEmpty()) || (pv && previewMarkers.isNotEmpty())
+        board?.let { b -> (if (any) View.VISIBLE else View.GONE).let { if (b.visibility != it) b.visibility = it } }
         updateScheduleView()
     }
 
@@ -1430,14 +1462,70 @@ class ClickService : AccessibilityService() {
             width = markerPx
             height = markerPx
         }
-        val marker = Marker(view, params)
+        val touch = if (TouchRegion.supported) null else View(this)
+        val marker = Marker(view, params, touch)
         makeDraggable(
-            view, view, params,
+            touch ?: view, view, params,
             onTap = { editPoint(index) },
-            onDragEnd = { savePositions() },
+            onDragEnd = { savePositions(); board?.let { TouchRegion.refresh(it) } },
+            place = { placeMarker(marker) },
         )
-        wm.addView(view, params)
+        view.translationX = params.x.toFloat()
+        view.translationY = params.y.toFloat()
+        board?.addView(view)
+        touch?.let { wm.addView(it, params) }
         return marker
+    }
+
+    private fun placeMarker(m: Marker) {
+        m.view.translationX = m.params.x.toFloat()
+        m.view.translationY = m.params.y.toFloat()
+        m.touch?.let { try { wm.updateViewLayout(it, m.params) } catch (_: Exception) {} }
+    }
+
+    /** 원을 그리는 창을 만들고, 이미 있으면 지금 화면 크기에 맞춘다. */
+    private fun fitBoard() {
+        refreshScreenSize()
+        val b = board
+        val old = boardParams
+        if (b != null && old != null) {
+            if (old.width == screenW && old.height == screenH) return
+            old.width = screenW
+            old.height = screenH
+            wm.updateViewLayout(b, old)
+            TouchRegion.refresh(b)
+            return
+        }
+        val params = overlayParams(0, 0).apply {
+            width = screenW
+            height = screenH
+            if (!TouchRegion.supported) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        val view = FrameLayout(this)
+        TouchRegion.install(view) {
+            Region().apply {
+                markers.forEach { m -> if (m.view.visibility == View.VISIBLE) op(m.params.x, m.params.y, m.params.x + markerPx, m.params.y + markerPx, Region.Op.UNION) }
+            }
+        }
+        view.visibility = View.GONE
+        wm.addView(view, params)
+        board = view
+        boardParams = params
+    }
+
+    private fun removeBoard() {
+        board?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        board = null
+        boardParams = null
+    }
+
+    /** 원을 한꺼번에 보이거나 숨긴다. */
+    private fun setMarkersVisibility(v: Int) {
+        markers.forEach { m ->
+            m.view.visibility = v
+            m.touch?.visibility = if (running) View.GONE else v
+        }
+        board?.let { TouchRegion.refresh(it) }
     }
 
     /** 시/분/초 입력 줄과, 그 값을 초로 읽는 함수(잘못된 값이면 null). */
@@ -1711,7 +1799,10 @@ class ClickService : AccessibilityService() {
     }
 
     private fun removeMarkers() {
-        markers.forEach { wm.removeView(it.view) }
+        markers.forEach { m ->
+            board?.removeView(m.view)
+            m.touch?.let { wm.removeView(it) }
+        }
         markers.clear()
         removePreviewMarkers()
     }
@@ -1745,9 +1836,10 @@ class ClickService : AccessibilityService() {
             val params = overlayParams(p.x - markerPx / 2, p.y - markerPx / 2).apply {
                 width = markerPx
                 height = markerPx
-                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             }
-            wm.addView(view, params)
+            view.translationX = params.x.toFloat()
+            view.translationY = params.y.toFloat()
+            board?.addView(view, FrameLayout.LayoutParams(markerPx, markerPx))
             previewMarkers.add(view)
         }
     }
@@ -1757,8 +1849,10 @@ class ClickService : AccessibilityService() {
     private var markersOverEdit = false
 
     private fun rebuildMarkers() {
-        markersOverEdit = editDialog?.isShowing == true
+        val began = SystemClock.uptimeMillis()
+        markersOverEdit = !TouchRegion.supported && editDialog?.isShowing == true
         removeMarkers()
+        fitBoard()
         val labels = markerLabels()
         config.points.forEachIndexed { i, p -> markers.add(createMarker(i, labels[i], p)) }
         addEndMacroPreview()
@@ -1767,6 +1861,8 @@ class ClickService : AccessibilityService() {
         // 기본값이 '터치 가능'이라 주입된 탭을 마커가 가로챈다. 실행 중이면 터치 통과로 다시 고정한다.
         if (running) setMarkersTouchable(false)
         updateInfo()
+        val took = SystemClock.uptimeMillis() - began
+        if (took >= SLOW_UI_MS) runLog("🐢 원 ${markers.size}개 그리는 데 ${took}ms")
     }
 
     private fun savePositions() {
@@ -1779,14 +1875,17 @@ class ClickService : AccessibilityService() {
 
     private fun setMarkersTouchable(touchable: Boolean) {
         markers.forEach { m ->
-            m.params.flags = if (touchable) {
-                m.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            } else {
-                m.params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            }
             m.view.alpha = if (touchable) 1f else 0.5f
-            wm.updateViewLayout(m.view, m.params)
+            m.touch?.visibility = if (touchable) m.view.visibility else View.GONE
         }
+        val b = board ?: return
+        val params = boardParams ?: return
+        if (!TouchRegion.supported) return
+        val off = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val flags = if (touchable) params.flags and off.inv() else params.flags or off
+        if (flags == params.flags) return
+        params.flags = flags
+        wm.updateViewLayout(b, params)
     }
 
     private var lastAutoViewAt = 0L
@@ -2294,7 +2393,7 @@ class ClickService : AccessibilityService() {
                 if (r != null) saveAuto(config.auto.dup().also { withRegion(one(it), r) })
                 showScheduleDialog(1)
             }.also { it.start() }
-            markers.forEach { it.view.visibility = View.GONE }
+            setMarkersVisibility(View.GONE)
             scheduleView?.visibility = View.GONE
         }
     }
@@ -3387,7 +3486,8 @@ class ClickService : AccessibilityService() {
     fun setOverlaysHidden(hidden: Boolean) {
         if (hidden) {
             panel?.visibility = View.GONE
-            (markers.map { it.view } + previewMarkers + listOfNotNull(scheduleView)).forEach { it.visibility = View.GONE }
+            setMarkersVisibility(View.GONE)
+            (previewMarkers + listOfNotNull(scheduleView)).forEach { it.visibility = View.GONE }
         } else if (recorder == null && regionPicker == null) {
             panel?.visibility = View.VISIBLE
             applyMarkerVisibility()
@@ -3804,8 +3904,13 @@ class ClickService : AccessibilityService() {
         // 시작이 늦어지고 앱이 강제 종료될 수 있으므로 화면 크기에 딱 맞춘다. 회전하면 retarget 이 다시 만든다.
         refreshScreenSize()
         catcherSize = screenW to screenH
-        for (r in coverRects(holes, 0, 0, screenW, screenH)) {
+        val whole = TouchRegion.supported
+        val rects = if (whole) listOf(intArrayOf(0, 0, screenW, screenH)) else coverLimited(holes)
+        for (r in rects) {
             val view = View(this)
+            if (whole) TouchRegion.install(view) {
+                Region(0, 0, r[2], r[3]).apply { holes.forEach { h -> op(h[0], h[1], h[2], h[3], Region.Op.DIFFERENCE) } }
+            }
             if (config.stopMode == StopMode.LONG_PRESS) {
                 val slop = ViewConfiguration.get(this).scaledTouchSlop
                 val timeout = ViewConfiguration.getLongPressTimeout().toLong()
@@ -3836,15 +3941,40 @@ class ClickService : AccessibilityService() {
                 width = r[2] - r[0]
                 height = r[3] - r[1]
                 flags = flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                if (whole) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             }
             wm.addView(view, params)
             catchers.add(view)
+            // 구멍 모양이 시스템에 전해지기 전에는 화면 전체가 막혀 우리 터치를 사용자 터치로 오해한다: 전해진 뒤에 켠다
+            if (whole) armCatcher(view, params)
         }
+    }
+
+    private fun armCatcher(view: View, params: WindowManager.LayoutParams) {
+        handler.postDelayed({
+            if (view !in catchers) return@postDelayed
+            if (!view.isLaidOut) { armCatcher(view, params); return@postDelayed }
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            try { wm.updateViewLayout(view, params) } catch (_: Exception) {}
+        }, CATCHER_ON_MS)
     }
 
     private fun removeTouchCatchers() {
         catchers.forEach { wm.removeView(it) }
         catchers.clear()
+    }
+
+    /**
+     * TouchRegion 을 못 쓰는 기기용: 이어지는 조각을 합치고 큰 조각부터 MAX_CATCHERS 개만 덮는다.
+     * 원 사이의 좁은 틈은 눌러도 정지되지 않지만, 창이 수백 개가 되어 앱이 굳는 것보다 낫다.
+     */
+    private fun coverLimited(holes: List<IntArray>): List<IntArray> {
+        val out = mutableListOf<IntArray>()
+        for (r in coverRects(holes, 0, 0, screenW, screenH)) {
+            val above = out.firstOrNull { it[0] == r[0] && it[2] == r[2] && it[3] == r[1] }
+            if (above != null) above[3] = r[3] else out.add(r)
+        }
+        return out.sortedByDescending { (it[2] - it[0]) * (it[3] - it[1]) }.take(MAX_CATCHERS)
     }
 
     /** 사각형 영역 [l,t,r,b]에서 구멍들을 뺀 나머지를 덮는 사각형 목록 (가로 띠로 나눠 계산). */
