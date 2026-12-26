@@ -96,8 +96,6 @@ data class Config(
     var endMacro: String = "",
     /** 예약 세션 목록. 비어 있지 않으면 ▶을 누른 시점 기준으로 각 세션 시각에 매크로를 반복 실행 */
     var sessions: MutableList<RunSession> = mutableListOf(),
-    /** 예약/시작 대기 중 게임이 끊기지 않도록 이 간격(초)마다 1번 포인트를 한 번 터치. 0 = 끔 */
-    var keepAliveSec: Int = 0,
     /** 실행 중 지금 누르는 포인트를 초록으로 강조 표시 (빠른 연타에서 깜빡여 보일 수 있음) */
     var highlightRun: Boolean = false,
     /** 최고 속도 모드: 속도 제한(묶음 사이 쉼)을 없앤다. 정지 버튼이 느려지니 볼륨 키로 정지 */
@@ -158,7 +156,11 @@ object Store {
 
     fun load(ctx: Context): Config {
         // 새 설치는 이미 빠른 기본값이므로 마이그레이션 표시만 해 둔다(이후 사용자가 끄면 유지)
-        val raw = prefs(ctx).getString(KEY, null) ?: return Config().also { it.fastDefaultsApplied = true }
+        val raw = prefs(ctx).getString(KEY, null) ?: return Config().also {
+            it.fastDefaultsApplied = true
+            it.highlightOffApplied = true
+            it.diagReset = true
+        }
         val cfg = try {
             fromJson(JSONObject(raw))
         } catch (e: Exception) {
@@ -652,7 +654,6 @@ object Store {
         cfg.screenReal = m.screenReal
         cfg.spec = m.spec
         cfg.source = m.source
-        // keepAliveSec(유지 탭 간격)은 앱 전체 설정이라 매크로를 불러와도 그대로 둔다
         cfg.currentMacro = name
         return true
     }
@@ -796,7 +797,6 @@ object Store {
             run {
                 sessionsFromJson(o.optJSONArray("sessions"))
             },
-            o.optInt("keepAliveSec", 0).coerceAtLeast(0),
             o.optBoolean("highlightRun", false),
             o.optBoolean("maxSpeed", false),
             o.optBoolean("swipeDebug", false),
@@ -851,7 +851,6 @@ object Store {
             .put("startDelaySec", cfg.startDelaySec)
             .put("endMacro", cfg.endMacro)
             .put("sessions", sessionsToJson(cfg.sessions))
-            .put("keepAliveSec", cfg.keepAliveSec)
             .put("highlightRun", cfg.highlightRun)
             .put("maxSpeed", cfg.maxSpeed)
             .put("swipeDebug", cfg.swipeDebug)

@@ -41,7 +41,6 @@ class SettingsActivity : Activity() {
     private lateinit var panelBtn: TextView
     private lateinit var repeatEdit: EditText
     private lateinit var loopDelayEdit: EditText
-    private lateinit var keepAliveEdit: EditText
     private lateinit var startHoursEdit: EditText
     private lateinit var startMinutesEdit: EditText
     private lateinit var startSecondsEdit: EditText
@@ -223,9 +222,7 @@ class SettingsActivity : Activity() {
             startMinutesEdit = numberEdit()
             startSecondsEdit = numberEdit()
             addView(hmsLabelRow("시작 대기 (0 = 바로)", listOf(startHoursEdit to "시간", startMinutesEdit to "분", startSecondsEdit to "초")))
-            keepAliveEdit = numberEdit()
-            addView(row("대기 중 유지 탭 (초)\n0 = 끔", keepAliveEdit, 10))
-            addView(hint("반복 횟수와 시간 제한 중 먼저 끝나는 쪽에서 멈춥니다. 예약을 쓰면 '시작 대기'는 무시됩니다. 유지 탭은 기다리는 동안 1번 포인트를 눌러 게임이 끊기지 않게 합니다."))
+            addView(hint("반복 횟수와 시간 제한 중 먼저 끝나는 쪽에서 멈춥니다. 예약을 쓰면 '시작 대기'는 무시됩니다."))
         }
         card("속도").apply {
             tapDurationEdit = numberEdit()
@@ -387,7 +384,6 @@ class SettingsActivity : Activity() {
         config = Store.load(this)
         repeatEdit.setText(config.repeat.toString())
         loopDelayEdit.setText(config.loopDelayMs.toString())
-        keepAliveEdit.setText(config.keepAliveSec.toString())
         startHoursEdit.setText((config.startDelaySec / 3600).toString())
         startMinutesEdit.setText((config.startDelaySec / 60 % 60).toString())
         startSecondsEdit.setText((config.startDelaySec % 60).toString())
@@ -415,7 +411,7 @@ class SettingsActivity : Activity() {
     /** 화면에 보이는 입력값 전체. 사용자가 여기서 무언가 바꿨는지 비교하는 용도. */
     private fun formState(): String {
         val edits = listOf(
-            repeatEdit, loopDelayEdit, keepAliveEdit, startHoursEdit, startMinutesEdit, startSecondsEdit,
+            repeatEdit, loopDelayEdit, startHoursEdit, startMinutesEdit, startSecondsEdit,
             limitHoursEdit, limitMinutesEdit, defaultDelayEdit, tapDurationEdit,
         ) + delayEdits + tapsEdits
         val checks = listOf(highlightCheck, maxSpeedCheck, swipeDebugCheck, showMemoryCheck, tapJitterCheck, splitTapsCheck, dimCheck, resumeCheck)
@@ -549,12 +545,6 @@ class SettingsActivity : Activity() {
             latest.maxRunMinutes = Store.hmsToSec(limitHours, limitMinutes, 0) / 60
             latest.startDelaySec = Store.hmsToSec(startH, startM, startS)
         }
-        val keepAlive = keepAliveEdit.text.toString().ifBlank { "0" }.toIntOrNull()
-        if (keepAlive == null || keepAlive < 0) {
-            Toast.makeText(this, "유지 탭 간격은 0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
-            return false
-        }
-        if (keepAlive != config.keepAliveSec) latest.keepAliveSec = keepAlive // 여기서 바꿨을 때만 (예약 창에서도 바꿀 수 있다)
         latest.defaultDelayMs = defaultDelay
         latest.stopMode = (stopModeGroup.findViewById<RadioButton>(stopModeGroup.checkedRadioButtonId)?.tag as? StopMode)
             ?: StopMode.ANY_TOUCH

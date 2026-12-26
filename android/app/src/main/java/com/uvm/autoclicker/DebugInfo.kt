@@ -31,7 +31,7 @@ object DebugInfo {
         }
         part("설정") {
             "포인트 ${c.points.size}개(예약 ${c.points.count { it.scheduled }}, 종결 ${c.points.count { it.ending }}) · 저장된 매크로 ${Store.macroNames(ctx).size}개 · 예약 ${c.sessions.size}개 · 반복 ${c.repeat}\n" +
-                "정지 방법=${c.stopMode.label} · 최고속도=${c.maxSpeed} · 실행 표시=${c.highlightRun} · 진단=${c.swipeDebug} · 유지 탭=${c.keepAliveSec}초 · 타이머 자동=${c.auto.enabled}"
+                "정지 방법=${c.stopMode.label} · 최고속도=${c.maxSpeed} · 실행 표시=${c.highlightRun} · 진단=${c.swipeDebug} · 타이머 자동=${c.auto.enabled}"
         }
         part("지금 상태") { ClickService.instance?.debugState() ?: "접근성 서비스가 꺼져 있음" }
         part("앱이 꺼진 기록") { exits(ctx) }

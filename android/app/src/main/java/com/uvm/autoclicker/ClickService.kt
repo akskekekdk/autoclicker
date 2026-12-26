@@ -1864,7 +1864,7 @@ class ClickService : AccessibilityService() {
         config.points.forEachIndexed { i, p -> markers.add(createMarker(i, labels[i], p)) }
         addEndMacroPreview()
         applyMarkerVisibility()
-        // 실행 중(예약 세션 전환·종료 매크로·대기 중 유지 탭 등)에 마커를 새로 만들면
+        // 실행 중(예약 세션 전환·종료 매크로 등)에 마커를 새로 만들면
         // 기본값이 '터치 가능'이라 주입된 탭을 마커가 가로챈다. 실행 중이면 터치 통과로 다시 고정한다.
         if (running) setMarkersTouchable(false)
         updateInfo()
@@ -2249,12 +2249,10 @@ class ClickService : AccessibilityService() {
             more.forEach { addView(it, Ui.wide(dp(6))) }
         }
         fun regionText(t: AutoTimer) = if (t.hasRegion) "위치 다시 지정 (${t.right - t.left}×${t.bottom - t.top})" else "타이머 위치 지정"
-        val keepAlive = Ui.numberField(c, config.keepAliveSec)
-        /** 다른 화면으로 넘어가기 전에, 이 창에 입력해 둔 시간 예약과 유지 탭을 남겨 둔다 */
+        /** 다른 화면으로 넘어가기 전에, 이 창에 입력해 둔 시간 예약을 남겨 둔다 */
         fun keepInputs() {
             val list = rows.map { it.read() }
             if (list.none { it == null }) config.sessions = Store.sortSessions(list.filterNotNull())
-            keepAlive.text.toString().ifBlank { "0" }.toIntOrNull()?.takeIf { it >= 0 }?.let { config.keepAliveSec = it }
             saveConfig()
         }
         var syncIdle = {}
@@ -2343,16 +2341,11 @@ class ClickService : AccessibilityService() {
         val box = Ui.column(c).apply {
             addView(tabs.view, Ui.wide(dp(4)))
             addView(timeTab); addView(autoTab)
-            addView(Ui.space(c, 8))
-            addView(Ui.stepRow(c, "대기 중 유지 탭 (초)\n0 = 끔", keepAlive, 10))
-            addView(Ui.hint(c, "기다리는 동안 1번 포인트를 이 간격으로 눌러 게임이 끊기지 않게 합니다."))
         }
         dialog = showForm("예약", box) {
-            val ka = keepAlive.text.toString().ifBlank { "0" }.toIntOrNull()
             val list = rows.map { it.read() }
             val autoErr = readAuto()
             when {
-                ka == null || ka < 0 -> "유지 탭 간격은 0 이상으로 입력하세요"
                 tabs.index == 0 && list.any { it == null } -> "시간은 0 이상, 횟수는 1 이상으로 입력하세요"
                 tabs.index == 1 && autoErr != null -> autoErr
                 tabs.index == 1 && !a.hasRegion -> "타이머 위치를 먼저 지정하세요"
@@ -2362,7 +2355,6 @@ class ClickService : AccessibilityService() {
                     a.enabled = tabs.index == 1
                     config.endMacro = "" // 종료 매크로 기능 제거: 예약 저장 시 항상 비운다
                     if (list.none { it == null }) config.sessions = Store.sortSessions(list.filterNotNull())
-                    config.keepAliveSec = ka
                     val kept = saveAuto(a)
                     rebuildMarkers()
                     Toast.makeText(this, when {
@@ -2905,7 +2897,6 @@ class ClickService : AccessibilityService() {
             if (sessionDone >= 0) startAt = nextFireAfter(sessionDone)
             advanceSession()
             persistPlan()
-            if (startAt > 0L) scheduleKeepAlive() // 첫 세션을 기다리는 동안에도 유지 탭을 보낸다
             scheduleSessionTick()
         } else if (config.startDelaySec > 0) {
             // 시작 대기: 이 동안은 화면을 자유롭게 쓸 수 있고, 시간이 되면 매크로를 시작한다 (■로 취소)
@@ -2913,7 +2904,6 @@ class ClickService : AccessibilityService() {
             startAt = runBaseAt + config.startDelaySec * 1000L
             updateInfo()
             scheduleStartCountdown()
-            scheduleKeepAlive()
         } else {
             activeRepeat = config.repeat
             beginRun()
@@ -2969,7 +2959,6 @@ class ClickService : AccessibilityService() {
         baseConfig?.let { if (config !== it) { config = it; rebuildMarkers() } }
         acquireWakeLock(bright = false)
         setScreenDimHint(true)
-        handler.removeCallbacks(keepAliveRunnable); scheduleKeepAlive()
         updateInfo()
     }
 
@@ -3125,7 +3114,6 @@ class ClickService : AccessibilityService() {
     private fun enterPhase(p: AutoPhase): Int {
         autoPhase = p
         startAt = 0L
-        handler.removeCallbacks(keepAliveRunnable)
         updateInfo()
         return ++autoGen
     }
@@ -3590,29 +3578,6 @@ class ClickService : AccessibilityService() {
         }, ((startAt - SystemClock.uptimeMillis()) % 1000).let { if (it <= 0) 1000L else it })
     }
 
-    /** 대기 중 게임이 끊기지 않도록 일정 간격으로 1번 포인트를 한 번 터치한다. */
-    private fun scheduleKeepAlive() {
-        if (config.keepAliveSec <= 0 || markers.isEmpty()) return
-        handler.postDelayed(keepAliveRunnable, config.keepAliveSec * 1000L)
-    }
-
-    private val keepAliveRunnable = Runnable {
-        if (running && startAt > 0 && config.keepAliveSec > 0 && markers.isNotEmpty()) try {
-            // 마커를 숨겨 두면 뷰 위치를 알 수 없으므로(왼쪽 위 구석을 누르게 됨) 포인트 좌표를 쓴다
-            refreshScreenSize()
-            val p0 = Screens.targets(config, Screens.current(this))[0]
-            val path = Path().apply { moveTo(p0[0], p0[1]) }
-            val g = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, 30))
-                .build()
-            dispatchGesture(g, null, handler)
-            scheduleKeepAlive()
-        } catch (e: Throwable) {
-            recordTickError("대기 중 유지 탭", e)
-            scheduleKeepAlive()
-        }
-    }
-
     /** 대기 틱에서 난 예외를 오류 기록에 남긴다 (앱은 죽이지 않는다). 같은 오류가 반복돼도 첫 기록만 남긴다. */
     private var tickErrorLogged = false
     private fun recordTickError(where: String, e: Throwable) {
@@ -3634,7 +3599,6 @@ class ClickService : AccessibilityService() {
         catcherArmedAt = if (beginRunAt - lastDispatchAt < INFLIGHT_MS) beginRunAt + INFLIGHT_MS else 0L
         refreshScreenSize()
         diag("▶실행시작 e$runEpoch (${config.points.size}p rep=$activeRepeat)")
-        handler.removeCallbacks(keepAliveRunnable)
         acquireWakeLock(bright = true)
         setScreenDimHint(false)
         // 예약 세션·종료 매크로는 실행 직전에 rebuildMarkers()로 마커를 새로 만드는데,

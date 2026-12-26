@@ -74,7 +74,6 @@ data class Config(
     startDelaySec: Int,                // ▶ 누르고 시작까지 대기(예약 세션 있으면 무시)
     endMacro: String,                  // 전체 반복 뒤 마지막에 한 번 실행할 매크로
     sessions: MutableList<RunSession>, // 예약 세션 목록
-    keepAliveSec: Int,                 // 대기 중 1번 포인트를 눌러 게임 끊김 방지(전역)
     highlightRun, maxSpeed, swipeDebug,
 )
 ```
@@ -133,7 +132,6 @@ data class RunSession(var startSec: Int, var repeats: Int, var macro: String)
   - `applySessionMacro()`: 세션의 매크로를 `config`에 올림(빈 이름이면 baseConfig=현재 매크로). 세션 안 매크로가 또 예약을 돌리지 않게 `sessions.clear()`.
 - `activeRepeat = session.repeats`(0=무한). 세션 반복은 **매크로 자체의 repeat를 덮어씀**.
 - 세션이 자기 반복을 다 마치면: 뒤에 세션이 더 있으면 다음 시각까지 유휴 대기, 마지막이면 종료/종료 매크로.
-- **대기 중 유지 탭(keepAliveSec)**: 유휴/시작 대기 동안 1번 포인트를 주기적으로 눌러 게임 세션 유지.
 - **실행 중 예약 목록 표시**: 실행 중에는 `config.sessions`가 비므로(세션 매크로로 교체됨), 시작 때 고정한 `scheduleSessions`를 읽어 목록/카운트다운을 보여준다. 포맷: `N. [시간값] 매크로이름 횟수`, 시간값은 실행 중엔 `[M:SS 뒤]`/`[실행 중]`/`[완료]`, 정지 중엔 설정 시각.
 
 ---
@@ -187,7 +185,7 @@ data class RunSession(var startSec: Int, var repeats: Int, var macro: String)
 
 1. 접근성 켜기 → 패널 표시(`buildPanel`) → 마커 그리기(`rebuildMarkers`).
 2. ＋로 포인트 추가(마지막 포인트 설정 상속), 드래그로 위치, 탭해서 포인트별 설정.
-3. 🔁로 전체 반복/시간 제한, ⏰로 예약 세션/유지 탭/종료 매크로, ⚙로 전역 설정.
+3. 🔁로 전체 반복/시간 제한, ⏰로 예약 세션/종료 매크로, ⚙로 전역 설정.
 4. ▶ → (예약 세션 있으면 세션 모드, 시작 대기 있으면 카운트다운, 아니면 즉시) → `beginRun` → `dispatchBatch` 루프.
 5. 정지: ■ 버튼 / 화면 터치(stopMode) / 볼륨 키 / 알림 / 시간·횟수 도달.
 
