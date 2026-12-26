@@ -109,6 +109,10 @@ class ClickService : AccessibilityService() {
         private const val RESUME_STABLE_MS = 10 * 60_000L
         /** 타이머 화면에서 이 시간 안에 못 읽으면 실패로 본다 */
         private const val AUTO_READ_TIMEOUT_MS = 20_000L
+        /** 안 떠 있던 타이머를 다시 보러 갔을 때, 이만큼 봐도 숫자가 없으면 아직 안 뜬 것으로 본다 */
+        private const val AUTO_PEEK_MS = 5_000L
+        /** 평소 매크로 한 바퀴가 이보다 짧으면, 이만큼은 돌고 나서 타이머를 다시 보러 간다 */
+        private const val AUTO_PEEK_GAP_MS = 30_000L
     }
 
     private class Marker(val view: TextView, val params: WindowManager.LayoutParams)
@@ -301,6 +305,15 @@ class ClickService : AccessibilityService() {
     private var idleByCycle = false
     private var idleOneMs = 0L
     private var idleStartedAt = 0L
+    /** 바퀴 단위로 돌다가 이제 대기 장소로 가기로 했는가 */
+    private var idleCut = false
+    /** 안 떠 있는 타이머가 있어, 지금 도는 대기 중 매크로가 끝나면 다시 읽으러 갈 것인가 / 지금 다시 읽으러 간 것인가 */
+    private var autoPeek = false
+    private var autoPeeking = false
+    /** 이번에 숫자가 없어서가 아니라 화면을 캡처하지 못해서 못 읽었는가 */
+    private var autoReadBroken = false
+    /** 본 매크로를 한 번이라도 마쳤는가 */
+    private var autoMained = false
     /** 시험 실행: 이동 → 읽기까지만 하고 결과를 보여준다 */
     private var autoTest = false
     private var recorder: Recorder? = null
@@ -1265,7 +1278,8 @@ class ClickService : AccessibilityService() {
                 fun l(p: AutoPhase, name: String) = (if (running && autoPhase == p && i == autoIdx) "▸ " else "   ") + (if (a.timers.size > 1) "[${i + 1}] " else "") + p.label + ": $name"
                 listOfNotNull(
                     if (t.leadSec > 0) l(AutoPhase.WAIT, a.waitRoute(i).lastOrNull() ?: "제자리") + " (${Ui.duration(t.leadSec * 1000.0)} 전)" else null,
-                    l(AutoPhase.MAIN, t.mainLabel) + (if (running && a.timers.size > 1 && autoFires[i] > 0L) " · " + Ui.hms((autoFires[i] - SystemClock.uptimeMillis()).coerceAtLeast(0) / 1000) else ""),
+                    l(AutoPhase.MAIN, t.mainLabel) + (if (running && a.timers.size > 1 && autoFires[i] > 0L) " · " + Ui.hms((autoFires[i] - SystemClock.uptimeMillis()).coerceAtLeast(0) / 1000)
+                        else if (running && a.timers.size > 1 && autoPhase == AutoPhase.IDLE && autoPeek) " · 아직 없음" else ""),
                 )
             }).plus(listOfNotNull(
                 if (running && autoFireAt > 0L) "본 매크로까지 " + Ui.hms((autoFireAt - SystemClock.uptimeMillis() + 999) / 1000) else null,
@@ -2976,6 +2990,9 @@ class ClickService : AccessibilityService() {
             autoFireAt = 0L
             autoFires.fill(0L)
             autoIdx = 0
+            autoPeek = false
+            autoPeeking = false
+            autoMained = false
             enterRunning(if (test) "타이머 읽기 시험" else "타이머 자동", waiting = true)
             planResumes = resumes
             baseConfig = config
@@ -3011,6 +3028,7 @@ class ClickService : AccessibilityService() {
 
     private fun autoGo() {
         autoIdx = 0
+        autoReadBroken = false
         autoGoRead(0)
     }
 
@@ -3032,9 +3050,14 @@ class ClickService : AccessibilityService() {
             AutoPhase.GO -> autoRead()
             AutoPhase.BACK -> if (autoBackToIdle) autoIdle() else autoGo()
             // 한 바퀴 더 돌 시간이 없거나, 대기 중 매크로가 시간 제한 등으로 먼저 끝남
-            AutoPhase.IDLE -> if (target.leadSec > 0) autoGoWait() else waitUntil(autoFireAt)
+            AutoPhase.IDLE -> when {
+                autoPeek && !idleCut -> autoPeekAgain()
+                target.leadSec > 0 -> autoGoWait()
+                else -> waitUntil(autoFireAt)
+            }
             AutoPhase.WAIT -> autoNextRoute()
             AutoPhase.MAIN -> {
+                autoMained = true
                 planResumes = 0
                 persistPlan()
                 when {
@@ -3056,10 +3079,23 @@ class ClickService : AccessibilityService() {
         val old = autoIdx
         autoIdx = i
         autoFireAt = autoFires[i]
-        val again = 2 * macroMs(auto.backMacro) + auto.timers.sumOf { macroMs(it.goMacro) + auto.settleMs + AUTO_READ_TIMEOUT_MS } + 10_000L
-        if (auto.loop && SystemClock.uptimeMillis() + again < leaveBy()) { autoIdx = old; autoFireAt = 0L; return false }
+        if (auto.loop && SystemClock.uptimeMillis() + rereadMs() < leaveBy()) { autoIdx = old; autoFireAt = 0L; return false }
         runLog("⏲ 타이머 ${i + 1} 차례 (${Ui.hms((autoFireAt - SystemClock.uptimeMillis()).coerceAtLeast(0) / 1000)} 남음)")
         return true
+    }
+
+    /** 타이머를 다시 읽고 돌아오는 데 넉넉히 걸리는 시간(ms) */
+    private fun rereadMs(): Long =
+        2 * macroMs(auto.backMacro) + auto.timers.sumOf { macroMs(it.goMacro) + auto.settleMs + AUTO_READ_TIMEOUT_MS } + 10_000L
+
+    /** 안 떠 있던 타이머를 다시 읽으러 간다. 읽어 둔 다른 타이머에 늦을 것 같으면 가지 않고 하던 대로 기다린다. */
+    private fun autoPeekAgain() {
+        planResumes = 0
+        persistPlan()
+        endCurrentRun()
+        if (autoFireAt > 0L && SystemClock.uptimeMillis() + rereadMs() >= leaveBy()) { autoIdle(); return }
+        autoPeeking = true
+        autoGo()
     }
 
     private fun autoStop(msg: String) {
@@ -3077,16 +3113,22 @@ class ClickService : AccessibilityService() {
         // 타이머 2 가 같은 화면에 있으면 화면이 뜨기를 또 기다릴 필요가 없다
         val settle = if (autoReadIdx > 0 && timer.goMacro.isEmpty()) 0L else auto.settleMs.toLong()
         val deadline = SystemClock.uptimeMillis() + settle + AUTO_READ_TIMEOUT_MS
+        // 전에도 안 떠 있던 타이머는 숫자가 하나도 안 보이면 오래 기다리지 않는다
+        val glance = if (autoPeeking && autoFires[autoReadIdx] == 0L) SystemClock.uptimeMillis() + settle + AUTO_PEEK_MS else Long.MAX_VALUE
+        var tries = 0
+        var seen = false
         fun again() {
             val began = SystemClock.uptimeMillis()
             readTimer(timer) { at, text, reading, bmp ->
                 bmp?.recycle()
                 if (!running || gen != autoGen) return@readTimer
                 if (text.isNotEmpty()) lastText = text
+                tries++
+                if (reading != null) seen = true
                 val end = reading?.let { tracker.add(at, it) }
                 when {
                     reading != null && end != null -> autoGotTimer(end, reading, text)
-                    SystemClock.uptimeMillis() > deadline -> autoReadMissed(lastText)
+                    SystemClock.uptimeMillis() > deadline || (!seen && tries >= 3 && SystemClock.uptimeMillis() > glance) -> autoReadMissed(lastText)
                     else -> handler.postDelayed({ if (running && gen == autoGen) again() }, (1200 - (SystemClock.uptimeMillis() - began)).coerceAtLeast(50))
                 }
             }
@@ -3105,6 +3147,7 @@ class ClickService : AccessibilityService() {
 
     /** 이번 타이머를 못 읽었다. 타이머가 둘이면 안 보이는 것은 건너뛰고 읽은 것만 쓴다 (전에 읽어 둔 시각이 아직 안 지났으면 그것을 쓴다). */
     private fun autoReadMissed(text: String) {
+        if (text.startsWith("(화면")) autoReadBroken = true // 캡처 실패나 화면 방향이 다름
         if (auto.timers.size > 1) runLog("⏲ ${autoTimerName(autoReadIdx)} 못 읽음 (보인 글자: \"${text.take(60)}\")")
         if (autoFires[autoReadIdx] <= SystemClock.uptimeMillis()) autoFires[autoReadIdx] = 0L
         autoReadNext(text)
@@ -3115,7 +3158,21 @@ class ClickService : AccessibilityService() {
         if (autoReadIdx + 1 < auto.timers.size) { endCurrentRun(); autoGoRead(autoReadIdx + 1); return }
         val now = SystemClock.uptimeMillis()
         val best = auto.timers.indices.filter { autoFires[it] > 0L }.minByOrNull { autoFires[it] }
-        if (best == null) { autoReadFailed(text); return }
+        val peeked = autoPeeking
+        autoPeeking = false
+        if (best == null) {
+            if (autoTest || autoReadBroken || !canPeek()) { autoReadFailed(text); return }
+            // 둘 다 아직 안 떠 있다: 평소 매크로를 돌고 와서 다시 읽는다
+            autoTries = 0
+            autoIdx = 0
+            autoFireAt = 0L
+            runLog("⏲ 타이머가 아직 없음 → 평소 매크로를 돌고 다시 읽음")
+            if (!peeked) Toast.makeText(this, "타이머가 아직 없어 평소 매크로를 돌고 다시 읽습니다", Toast.LENGTH_SHORT).show()
+            autoBackToIdle = true
+            if (auto.backMacro.isEmpty()) autoIdle() else autoRunMacro(AutoPhase.BACK, auto.backMacro, null)
+            return
+        }
+        val known = autoFireAt > 0L && autoIdx == best
         fun left(i: Int) = Ui.hms((autoFires[i] - auto.timers[i].offsetMs - now).coerceAtLeast(0) / 1000)
         if (autoTest) {
             autoStop(if (auto.timers.size == 1) "읽기 성공: ${left(0)} 남음"
@@ -3125,7 +3182,7 @@ class ClickService : AccessibilityService() {
         autoTries = 0
         autoIdx = best
         autoFireAt = autoFires[best]
-        Toast.makeText(this, "${autoTimerName(best)} ${left(best)} → '${target.mainLabel}' 예약", Toast.LENGTH_SHORT).show()
+        if (!known) Toast.makeText(this, "${autoTimerName(best)} ${left(best)} → '${target.mainLabel}' 예약", Toast.LENGTH_SHORT).show()
         if (auto.timers.size > 1) runLog("⏲ 타이머 ${best + 1} 이(가) 먼저 → '${target.mainLabel}'")
         autoBackToIdle = true
         // 지금은 마지막 타이머를 읽은 화면에 있다. 고른 타이머의 화면이기도 한가
@@ -3172,6 +3229,7 @@ class ClickService : AccessibilityService() {
         // 기기가 느려 예상보다 오래 걸리면 실제로 걸린 평균을 쓴다
         val one = maxOf(idleOneMs, (at - idleStartedAt) / cycle)
         if (roomForCycle(at, one)) return false
+        idleCut = true
         runLog("⏲ ${cycle}바퀴 돌고 멈춤 (한 바퀴 ${Ui.hms(one / 1000)}, 본 매크로까지 ${Ui.hms((autoFireAt - at) / 1000)})")
         return true
     }
@@ -3209,9 +3267,28 @@ class ClickService : AccessibilityService() {
         }
     }
 
+    /** 안 떠 있는 타이머를 바퀴 사이에 다시 보러 갈 수 있는가: 타이머 2개를 쓰고, 평소 돌릴 매크로가 있을 때 */
+    private fun canPeek() = auto.timers.size > 1 && (auto.loop || !autoMained) && idleCycleMs() != null
+
+    /** 안 떠 있는 타이머가 있으면 대기 중 매크로를 몇 바퀴 돌고 다시 읽으러 갈지. 0 = 다시 읽지 않는다 */
+    private fun peekRepeats(now: Long): Int {
+        if (auto.timers.indices.none { autoFires[it] == 0L } || !canPeek()) return 0
+        val one = (idleCycleMs() ?: return 0).coerceAtLeast(1)
+        val n = ((AUTO_PEEK_GAP_MS + one - 1) / one).coerceAtLeast(1)
+        return if (autoFireAt == 0L || now + n * one + rereadMs() < leaveBy()) n.toInt() else 0
+    }
+
     /** 본 매크로 시각까지 기다린다 (대기 중 매크로가 있으면 돌리면서). */
     private fun autoIdle() {
         val now = SystemClock.uptimeMillis()
+        idleCut = false
+        val peek = peekRepeats(now)
+        autoPeek = peek > 0
+        if (autoFireAt == 0L) { // 둘 다 아직 안 떠 있음
+            idleByCycle = false
+            if (autoPeek) autoRunMacro(AutoPhase.IDLE, idleName()!!, peek) else autoRestart()
+            return
+        }
         // 이미 시간이 됐어도, 대기 장소에서 시작하는 매크로라면 거기까지는 가서 실행한다
         if (autoFireAt <= now) { if (target.leadSec > 0) autoGoWait() else autoMain(); return }
         idleByCycle = false
@@ -3222,7 +3299,7 @@ class ClickService : AccessibilityService() {
             if (one == null) cutAt = leaveBy() else { idleByCycle = true; idleOneMs = one; idleStartedAt = now }
         }
         val idle = idleName()
-        if (idle != null) autoRunMacro(AutoPhase.IDLE, idle, 0)
+        if (idle != null) autoRunMacro(AutoPhase.IDLE, idle, peek)
         else { enterPhase(AutoPhase.IDLE); waitUntil(autoFireAt) }
         if (running) autoTick(cutAt)
     }
