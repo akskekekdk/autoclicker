@@ -473,6 +473,11 @@ class SettingsActivity : Activity() {
             val tapsEdit = numberEdit().apply { setText(p.taps.toString()) }
             tapsEdits.add(tapsEdit)
             val del = button("삭제", 2) {
+                if (!sameMacro(Store.load(this))) { // 그사이 패널에서 포인트가 바뀌었으면 번호가 다른 포인트를 가리킬 수 있다
+                    refresh()
+                    Toast.makeText(this, "포인트가 바뀌어 목록을 새로 고쳤습니다. 다시 눌러 주세요", Toast.LENGTH_SHORT).show()
+                    return@button
+                }
                 // 입력한 값이 잘못됐으면 저장 안내만 하고 지우지 않는다 (번호가 어긋나는 것 방지)
                 if (!save() || i !in config.points.indices) return@button
                 Store.removePoint(config.points, i)
@@ -528,22 +533,24 @@ class SettingsActivity : Activity() {
         }
         // 서비스에서 마커를 옮겼을 수 있으므로 최신 좌표를 다시 읽어 대기값만 덮어쓴다
         val latest = Store.load(this)
-        if (latest.points.size == delays.size) {
+        // 입력하는 사이 패널에서 다른 매크로를 불러왔거나 포인트를 고쳤으면, 매크로마다 다른 값은 건드리지 않는다
+        val same = sameMacro(latest)
+        if (same) {
             latest.points.forEachIndexed { i, p ->
                 p.delayMs = delays[i]!!
                 p.taps = taps[i]!!
             }
+            latest.repeat = repeat
+            latest.loopDelayMs = loopDelay
+            latest.maxRunMinutes = Store.hmsToSec(limitHours, limitMinutes, 0) / 60
+            latest.startDelaySec = Store.hmsToSec(startH, startM, startS)
         }
-        latest.repeat = repeat
-        latest.loopDelayMs = loopDelay
-        latest.maxRunMinutes = Store.hmsToSec(limitHours, limitMinutes, 0) / 60
-        latest.startDelaySec = Store.hmsToSec(startH, startM, startS)
         val keepAlive = keepAliveEdit.text.toString().ifBlank { "0" }.toIntOrNull()
         if (keepAlive == null || keepAlive < 0) {
             Toast.makeText(this, "유지 탭 간격은 0 이상의 숫자로 입력하세요", Toast.LENGTH_SHORT).show()
             return false
         }
-        latest.keepAliveSec = keepAlive
+        if (keepAlive != config.keepAliveSec) latest.keepAliveSec = keepAlive // 여기서 바꿨을 때만 (예약 창에서도 바꿀 수 있다)
         latest.defaultDelayMs = defaultDelay
         latest.stopMode = (stopModeGroup.findViewById<RadioButton>(stopModeGroup.checkedRadioButtonId)?.tag as? StopMode)
             ?: StopMode.ANY_TOUCH
@@ -555,12 +562,18 @@ class SettingsActivity : Activity() {
         latest.splitDistinctTaps = splitTapsCheck.isChecked
         latest.dimWhileWaiting = dimCheck.isChecked
         latest.autoResume = resumeCheck.isChecked
-        latest.tapDurationMs = tapDuration
+        if (same) latest.tapDurationMs = tapDuration
         Store.save(this, latest)
         config = latest
         ClickService.instance?.reload()
-        savedForm = formState()
+        if (same) savedForm = formState() else refresh()
         return true
+    }
+
+    /** 이 화면을 채운 뒤로 매크로가 그대로인가 (화면이 바뀌어 좌표만 옮겨진 것은 같은 것으로 본다) */
+    private fun sameMacro(now: Config): Boolean {
+        fun key(c: Config) = listOf(c.currentMacro, c.repeat, c.loopDelayMs, c.points.map { it.copy(x = 0, y = 0) })
+        return key(now) == key(config)
     }
 
     // ------------------------------------------------------------- widgets
