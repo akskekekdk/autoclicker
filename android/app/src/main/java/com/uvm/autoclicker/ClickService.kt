@@ -1326,7 +1326,8 @@ class ClickService : AccessibilityService() {
                 // 실행 중에는 지금 기다리는 타이머에만 ▸ 를 붙인다
                 fun l(p: AutoPhase, name: String) = (if (running && autoPhase == p && i == autoIdx) "▸ " else "   ") + (if (a.timers.size > 1) "[${i + 1}] " else "") + p.label + ": $name"
                 listOfNotNull(
-                    if (t.leadSec > 0) l(AutoPhase.WAIT, a.waitRoute(i).lastOrNull() ?: "제자리") + " (${Ui.duration(t.leadSec * 1000.0)} 전)" else null,
+                    if (t.leadSec > 0) l(AutoPhase.WAIT, a.waitRoute(i).lastOrNull() ?: "제자리") + " (${Ui.duration(t.leadSec * 1000.0)} 전" +
+                        (if (t.waitAgain) "부터 ${if (t.waitUntilSec > 0) Ui.duration(t.waitUntilSec * 1000.0) + " 전" else "끝"}까지 ${Ui.duration(t.waitGapSec * 1000.0)}마다" else "") + ")" else null,
                     l(AutoPhase.MAIN, t.mainLabel) + (if (running && a.timers.size > 1 && autoFires[i] > 0L) " · " + Ui.hms((autoFires[i] - SystemClock.uptimeMillis()).coerceAtLeast(0) / 1000)
                         else if (running && a.timers.size > 1 && autoPhase == AutoPhase.IDLE && autoPeek) " · 아직 없음" else ""),
                 )
@@ -2194,6 +2195,34 @@ class ClickService : AccessibilityService() {
         val hm2 = Ui.Chips(c, listOf("분:초", "시:분"), if (b.twoIsHourMinute) 1 else 0)
         val (twoRow, twoSw) = Ui.switchRow(c, "타이머 2도 함께 보기", "두 타이머 중 먼저 끝나는 쪽의 대기 장소로 가서 그쪽 매크로를 실행합니다", b.enabled)
         val (cutRow, cutSw) = Ui.switchRow(c, "다른 타이머가 되면 끊고 넘어가기", "본 매크로가 도는 중에 다른 타이머가 0이 되면 바로 끊고 그쪽 매크로를 합니다. 끄면 끝까지 한 뒤 넘어갑니다", a.cutMain)
+        /** '대기 장소로 여러 번 가기' 칸과, 입력을 t 에 옮기는 함수 (잘못된 값이면 안내 글) */
+        fun againBlock(t: AutoTimer, head: String): Pair<View, (Int) -> String?> {
+            val (row, sw) = Ui.switchRow(c, "대기 장소로 여러 번 가기", "위 매크로를 한 번만 하지 않고, 쉬었다가 다시 하기를 반복합니다", t.waitAgain)
+            val (gapRow, readGap) = hmsRow(c, t.waitGapSec)
+            val (untilRow, readUntil) = hmsRow(c, t.waitUntilSec)
+            val more = Ui.column(c).apply {
+                addView(Ui.label(c, "한 번 끝나고 다시 하기까지 쉬는 시간")); addView(gapRow)
+                addView(Ui.label(c, "본 매크로 얼마 전까지 반복할지")); addView(untilRow)
+                addView(Ui.hint(c, "이미 대기 장소에 가 있을 때 다시 눌러도 되는 매크로여야 합니다."))
+                visibility = if (t.waitAgain) View.VISIBLE else View.GONE
+            }
+            sw.setOnCheckedChangeListener { _, on -> more.visibility = if (on) View.VISIBLE else View.GONE }
+            return Ui.column(c).apply { addView(row); addView(more) } to { lead ->
+                val gap = readGap()
+                val until = readUntil()
+                val hasRoute = t.waitMacro.isNotEmpty() || a.goMacro.isNotEmpty() || (t !== a && t.goMacro.isNotEmpty())
+                when {
+                    !sw.isChecked -> { t.waitAgain = false; null }
+                    lead <= 0 -> "${head}대기 장소로 여러 번 가려면 '얼마나 먼저'를 0보다 크게 입력하세요"
+                    !hasRoute -> "${head}여러 번 할 대기 장소 매크로를 고르세요"
+                    gap == null || gap !in 1..86_400 -> "${head}쉬는 시간은 1초 이상으로 입력하세요"
+                    until == null || until >= lead -> "${head}반복을 멈출 시간은 '얼마나 먼저'보다 짧게 입력하세요"
+                    else -> { t.waitAgain = true; t.waitGapSec = gap; t.waitUntilSec = until; null }
+                }
+            }
+        }
+        val (againView, readAgain) = againBlock(a, "")
+        val (againView2, readAgain2) = againBlock(b, "타이머 2: ")
         fun readSecond(): String? {
             val r = mainRep2.text.toString().toIntOrNull()
             val o = offset2.text.toString().ifBlank { "0" }.toDoubleOrNull()
@@ -2202,7 +2231,7 @@ class ClickService : AccessibilityService() {
                 r == null || r < 1 -> "타이머 2의 본 매크로 반복은 1 이상으로 입력하세요"
                 o == null || o < -3600 || o > 3600 -> "타이머 2의 시작 보정은 -3600~3600초로 입력하세요"
                 l == null || l !in 0..86_400 -> "타이머 2의 미리 가 있을 시간은 0~24시간으로 입력하세요"
-                else -> {
+                else -> readAgain2(l) ?: run {
                     b.enabled = twoSw.isChecked
                     b.mainRepeats = r
                     b.offsetMs = Math.round(o * 1000).toInt()
@@ -2226,7 +2255,7 @@ class ClickService : AccessibilityService() {
                 w == null || w < 0 || w > 120 -> "화면 대기는 0~120초로 입력하세요"
                 l == null || l !in 0..86_400 -> "미리 가 있을 시간은 0~24시간으로 입력하세요"
                 t == null || t !in 0..1000 -> "재시도는 0~1000으로 입력하세요"
-                else -> {
+                else -> readAgain(l) ?: run {
                     a.mainRepeats = r
                     a.offsetMs = Math.round(o * 1000).toInt()
                     a.settleMs = Math.round(w * 1000).toInt()
@@ -2297,6 +2326,7 @@ class ClickService : AccessibilityService() {
             addView(step(4, "평소에(기다리는 동안) 돌릴 매크로", idleBtn))
             addView(step(5, "미리 대기 장소에 가 있기", Ui.label(c, "본 매크로보다 얼마나 먼저 (모두 0 = 끔)"), leadRow,
                 pickerButton(c, none("타이머를 읽은 위치로 (이동 매크로)"), a.waitMacro, "대기 장소로 가는 매크로") { a.waitMacro = it },
+                againView,
                 Ui.hint(c, "타이머가 이 시간보다 많이 남아 있으면 평소 매크로를 계속 돌고, 이 시간 안으로 들어오면 돌던 바퀴를 마치고 대기 장소로 갑니다.\n예: 20분으로 정하고 한 바퀴가 10분일 때, 타이머 33분 → 두 바퀴 돌고 13분 남았을 때 갑니다. 한 바퀴를 더 돌면 타이머를 놓칠 때는 돌지 않습니다.")))
             addView(step(6, "시간이 되면 실행할 매크로", pickerButton(c, none(if (saved) "이 매크로 ($current)" else "이 매크로"), a.mainMacro, "본 매크로") { a.mainMacro = it; syncIdle() },
                 Ui.stepRow(c, "반복 (회)", mainRep, 1, 1), Ui.stepRow(c, "시작 보정 (초)\n-1 = 1초 먼저", offset, 1, -3600, 3600)))
@@ -2315,7 +2345,7 @@ class ClickService : AccessibilityService() {
                     addView(hm2.view, LinearLayout.LayoutParams(dp(140), LinearLayout.LayoutParams.WRAP_CONTENT))
                 }))
                 addView(step(3, "타이머 2의 대기 장소에 가 있기", Ui.label(c, "타이머 2의 매크로보다 얼마나 먼저 (모두 0 = 끔)"), leadRow2,
-                    pickerButton(c, none("타이머 2를 읽은 위치로"), b.waitMacro, "타이머 2 대기 장소로 가는 매크로") { b.waitMacro = it }))
+                    pickerButton(c, none("타이머 2를 읽은 위치로"), b.waitMacro, "타이머 2 대기 장소로 가는 매크로") { b.waitMacro = it }, againView2))
                 addView(step(4, "타이머 2가 끝나면 실행할 매크로", pickerButton(c, none(if (saved) "이 매크로 ($current)" else "이 매크로"), b.mainMacro, "타이머 2 매크로") { b.mainMacro = it; syncIdle() },
                     Ui.stepRow(c, "반복 (회)", mainRep2, 1, 1), Ui.stepRow(c, "시작 보정 (초)\n-1 = 1초 먼저", offset2, 1, -3600, 3600)))
                 addView(cutRow, Ui.wide(dp(12)))
@@ -3377,11 +3407,17 @@ class ClickService : AccessibilityService() {
         autoRunMacro(AutoPhase.WAIT, next, null)
     }
 
-    /** 대기 장소에서 본 매크로 시각까지 가만히 기다린다. */
+    /** 대기 장소에서 본 매크로 시각까지 가만히 기다린다. 되풀이하도록 정했으면 쉬었다가 다시 대기 장소로 간다. */
     private fun autoHold() {
-        enterPhase(AutoPhase.WAIT)
+        val gen = enterPhase(AutoPhase.WAIT)
         waitUntil(autoFireAt)
         autoTick()
+        if (!running || !target.waitAgain) return
+        val route = auto.waitRoute(autoIdx)
+        val next = SystemClock.uptimeMillis() + target.waitGapSec * 1000L
+        // 본 매크로에 늦을 만큼 오래 걸리면 다시 가지 않는다
+        if (route.isEmpty() || next > autoFireAt - target.waitUntilSec * 1000L || next > mustLeaveAt()) return
+        handler.postDelayed({ if (running && gen == autoGen) autoGoWait() }, target.waitGapSec * 1000L)
     }
 
     private fun autoReadFailed(text: String) {

@@ -42,6 +42,10 @@ data class AutoTimer(
     var second: AutoTimer? = null,
     /** 한 타이머의 본 매크로가 도는 중에 다른 타이머가 0이 되면, 끊고 그쪽 본 매크로로 넘어갈지 */
     var cutMain: Boolean = true,
+    /** 대기 장소로 가는 매크로를 한 번만 하지 않고, 끝난 뒤 waitGapSec 초를 쉬고 다시 하기를 본 매크로 waitUntilSec 초 전까지 되풀이할지 */
+    var waitAgain: Boolean = false,
+    var waitGapSec: Int = 60,
+    var waitUntilSec: Int = 300,
 ) {
     /** 타이머 2 까지 따로 복사한다 */
     fun dup() = copy(second = second?.copy())
@@ -102,6 +106,7 @@ data class AutoTimer(
         .put("l", left).put("t", top).put("r", right).put("b", bottom).put("sw", screenW).put("sh", screenH)
         .put("offsetMs", offsetMs).put("hm", twoIsHourMinute).put("settleMs", settleMs)
         .put("retries", retries).put("loop", loop).put("lead", leadSec).put("wait", waitMacro).put("cutMain", cutMain)
+        .put("waitAgain", waitAgain).put("waitGap", waitGapSec).put("waitUntil", waitUntilSec)
 
     companion object {
         // 매크로 이름과 겹치지 않는 값
@@ -117,6 +122,7 @@ data class AutoTimer(
             o.optInt("retries", 3).coerceIn(0, 1000), o.optBoolean("loop", true),
             o.optInt("lead", 0).coerceIn(0, 86_400), o.optString("wait"),
             o.optJSONObject("second")?.let { fromJson(it) }, o.optBoolean("cutMain", true),
+            o.optBoolean("waitAgain", false), o.optInt("waitGap", 60).coerceIn(1, 86_400), o.optInt("waitUntil", 300).coerceIn(0, 86_400),
         )
     }
 }
