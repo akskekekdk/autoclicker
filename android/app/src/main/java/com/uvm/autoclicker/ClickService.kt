@@ -109,6 +109,11 @@ class ClickService : AccessibilityService() {
         private const val RESUME_STABLE_MS = 10 * 60_000L
         /** 타이머 화면에서 이 시간 안에 못 읽으면 실패로 본다 */
         private const val AUTO_READ_TIMEOUT_MS = 20_000L
+        /** 숫자가 보이는데 글자 인식이 느린 기기면, 이만큼은 읽어 보고 / 길어도 여기까지만 기다린다 */
+        private const val AUTO_READ_MIN_TRIES = 6
+        private const val AUTO_READ_LIMIT_MS = 90_000L
+        /** 읽어 둔 타이머까지 이만큼도 안 남았으면, 안 보이는 다른 타이머는 잠깐만 본다 */
+        private const val HURRY_MS = 120_000L
         /** 안 떠 있던 타이머를 다시 보러 갔을 때, 이만큼 봐도 숫자가 없으면 아직 안 뜬 것으로 본다 */
         private const val AUTO_PEEK_MS = 5_000L
         private const val AUTO_NO_CYCLE_MS = 60_000L
@@ -315,6 +320,8 @@ class ClickService : AccessibilityService() {
     private var idleTimers: Pair<LongArray, LongArray>? = null
     /** 이번에 숫자가 없어서가 아니라 화면을 캡처하지 못해서 못 읽었는가 */
     private var autoReadBroken = false
+    /** 타이머 하나를 읽는 데 넉넉히 잡을 시간. 느린 기기에서 더 걸린 적이 있으면 그만큼 늘린다 */
+    private var autoReadMs = AUTO_READ_TIMEOUT_MS
     /** 본 매크로를 한 번이라도 마쳤는가 */
     private var autoMained = false
     /** 시험 실행: 이동 → 읽기까지만 하고 결과를 보여준다 */
@@ -3090,7 +3097,7 @@ class ClickService : AccessibilityService() {
 
     /** 타이머를 다시 읽고 돌아오는 데 넉넉히 걸리는 시간(ms) */
     private fun rereadMs(): Long =
-        2 * macroMs(auto.backMacro) + auto.timers.sumOf { macroMs(it.goMacro) + auto.settleMs + AUTO_READ_TIMEOUT_MS } + 10_000L
+        2 * macroMs(auto.backMacro) + auto.timers.sumOf { macroMs(it.goMacro) + auto.settleMs + autoReadMs } + 10_000L
 
     /** 안 떠 있던 타이머를 다시 읽으러 간다. 읽어 둔 다른 타이머에 늦을 것 같으면 가지 않고 하던 대로 기다린다. */
     private fun autoPeekAgain() {
@@ -3120,8 +3127,17 @@ class ClickService : AccessibilityService() {
         val deadline = SystemClock.uptimeMillis() + settle + AUTO_READ_TIMEOUT_MS
         // 전에도 안 떠 있던 타이머는 숫자가 하나도 안 보이면 오래 기다리지 않는다
         val glance = if (canPeek() && (autoPeeking || autoMained) && autoFires[autoReadIdx] == 0L) SystemClock.uptimeMillis() + settle + AUTO_PEEK_MS else Long.MAX_VALUE
+        val readFrom = SystemClock.uptimeMillis() + settle
         var tries = 0
         var seen = false
+        val hurry = hurryAt()
+        fun givenUp(now: Long) = when {
+            now >= hurry -> true // 이미 읽은 타이머에 늦지 않으려면 지금 가야 한다
+            hurry != Long.MAX_VALUE && !seen && hurry - now < HURRY_MS && now > readFrom + AUTO_PEEK_MS -> true
+            seen && tries < AUTO_READ_MIN_TRIES -> now > readFrom + AUTO_READ_LIMIT_MS
+            now > deadline -> true
+            else -> !seen && tries >= 3 && now > glance
+        }
         fun again() {
             val began = SystemClock.uptimeMillis()
             readTimer(timer) { at, text, reading, bmp ->
@@ -3131,9 +3147,10 @@ class ClickService : AccessibilityService() {
                 tries++
                 if (reading != null) seen = true
                 val end = reading?.let { tracker.add(at, it) }
+                autoReadMs = maxOf(autoReadMs, SystemClock.uptimeMillis() - readFrom)
                 when {
                     reading != null && end != null -> autoGotTimer(end, reading, text)
-                    SystemClock.uptimeMillis() > deadline || (!seen && tries >= 3 && SystemClock.uptimeMillis() > glance) -> autoReadMissed(lastText)
+                    givenUp(SystemClock.uptimeMillis()) -> autoReadMissed(lastText)
                     else -> handler.postDelayed({ if (running && gen == autoGen) again() }, (1200 - (SystemClock.uptimeMillis() - began)).coerceAtLeast(50))
                 }
             }
@@ -3148,6 +3165,10 @@ class ClickService : AccessibilityService() {
         autoReadNext("")
     }
 
+    /** 이번에 읽는 타이머 말고 이미 읽어 둔 타이머에 늦지 않으려면 늦어도 읽기를 그만둬야 하는 시각 (없으면 MAX) */
+    private fun hurryAt(): Long = auto.timers.indices.filter { it != autoReadIdx && autoFires[it] > SystemClock.uptimeMillis() }
+        .minOfOrNull { i -> autoFires[i] - macroMs(auto.backMacro) - (if (auto.timers[i].leadSec > 0) auto.waitRoute(i).sumOf { macroMs(it) } else 0L) - 3000L } ?: Long.MAX_VALUE
+
     private fun autoTimerName(i: Int) = if (auto.timers.size > 1) "타이머 ${i + 1}" else "타이머"
 
     /** 이번 타이머를 못 읽었다. 타이머가 둘이면 안 보이는 것은 건너뛰고 읽은 것만 쓴다 (전에 읽어 둔 시각이 아직 안 지났으면 그것을 쓴다). */
@@ -3160,7 +3181,14 @@ class ClickService : AccessibilityService() {
 
     /** 다음 타이머를 읽거나, 다 읽었으면 먼저 끝나는 타이머를 고른다. */
     private fun autoReadNext(text: String) {
-        if (autoReadIdx + 1 < auto.timers.size) { endCurrentRun(); autoGoRead(autoReadIdx + 1); return }
+        if (autoReadIdx + 1 < auto.timers.size) {
+            endCurrentRun()
+            val from = autoReadIdx
+            autoReadIdx++
+            // 다음 타이머 화면까지 다녀올 틈이 없으면 읽은 타이머부터 한다
+            if (autoTest || SystemClock.uptimeMillis() + macroMs(auto.timers[autoReadIdx].goMacro) < hurryAt()) { autoGoRead(autoReadIdx); return }
+            runLog("⏲ 타이머 ${from + 1} 이(가) 곧 끝나 ${autoTimerName(autoReadIdx)} 은(는) 나중에 읽음")
+        }
         val now = SystemClock.uptimeMillis()
         val best = auto.timers.indices.filter { autoFires[it] > 0L }.minByOrNull { autoFires[it] }
         val peeked = autoPeeking
