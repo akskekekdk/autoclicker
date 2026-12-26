@@ -40,6 +40,8 @@ data class AutoTimer(
      * 이동(goMacro: 타이머 1 화면에서 가는 길, 빈 문자열 = 같은 화면)·위치·보정·두 칸 형식·미리 가 있기·본 매크로만 쓰고 나머지는 타이머 1 의 것을 따른다.
      */
     var second: AutoTimer? = null,
+    /** 한 타이머의 본 매크로가 도는 중에 다른 타이머가 0이 되면, 끊고 그쪽 본 매크로로 넘어갈지 */
+    var cutMain: Boolean = true,
 ) {
     /** 타이머 2 까지 따로 복사한다 */
     fun dup() = copy(second = second?.copy())
@@ -99,7 +101,7 @@ data class AutoTimer(
         .put("main", mainMacro).put("mainRepeats", mainRepeats)
         .put("l", left).put("t", top).put("r", right).put("b", bottom).put("sw", screenW).put("sh", screenH)
         .put("offsetMs", offsetMs).put("hm", twoIsHourMinute).put("settleMs", settleMs)
-        .put("retries", retries).put("loop", loop).put("lead", leadSec).put("wait", waitMacro)
+        .put("retries", retries).put("loop", loop).put("lead", leadSec).put("wait", waitMacro).put("cutMain", cutMain)
 
     companion object {
         // 매크로 이름과 겹치지 않는 값
@@ -114,7 +116,7 @@ data class AutoTimer(
             o.optInt("settleMs", 1500).coerceIn(0, 120_000),
             o.optInt("retries", 3).coerceIn(0, 1000), o.optBoolean("loop", true),
             o.optInt("lead", 0).coerceIn(0, 86_400), o.optString("wait"),
-            o.optJSONObject("second")?.let { fromJson(it) },
+            o.optJSONObject("second")?.let { fromJson(it) }, o.optBoolean("cutMain", true),
         )
     }
 }

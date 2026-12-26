@@ -57,6 +57,8 @@ class ClickService : AccessibilityService() {
         @Volatile private var crashRecorderInstalled = false
 
         private const val MARKER_DP = 32
+        /** 패널을 끄는 손잡이의 두께 */
+        private const val HANDLE_DP = 14
         private const val NOTIF_CHANNEL = "autoclicker_run"
         private const val NOTIF_ID = 1001
         /** 화면이 바뀐 뒤 자리잡을 때까지 기다리는 시간 */
@@ -120,6 +122,8 @@ class ClickService : AccessibilityService() {
         private const val AUTO_READ_LIMIT_MS = 90_000L
         /** 읽어 둔 타이머까지 이만큼도 안 남았으면, 안 보이는 다른 타이머는 잠깐만 본다 */
         private const val HURRY_MS = 120_000L
+        /** 두 타이머가 이 안에 끝나면 동시에 끝난 것으로 본다 (초 단위로 읽으므로 1초쯤 어긋난다) */
+        private const val AUTO_SAME_MS = 1500L
         /** 안 떠 있던 타이머를 다시 보러 갔을 때, 이만큼 봐도 숫자가 없으면 아직 안 뜬 것으로 본다 */
         private const val AUTO_PEEK_MS = 5_000L
         private const val AUTO_NO_CYCLE_MS = 60_000L
@@ -905,7 +909,7 @@ class ClickService : AccessibilityService() {
         setTextColor(Color.parseColor("#DCE3F5"))
         val r = dp(12).toFloat()
         background = Ui.ripple(null, r, 0x33FFFFFF)
-        setPadding(0, dp(5), 0, dp(4))
+        setPadding(0, dp(2), 0, dp(2))
         setBtn(this, icon, label)
         setOnClickListener { onClick() }
     }
@@ -913,10 +917,10 @@ class ClickService : AccessibilityService() {
     private fun setBtn(v: TextView, icon: Int, label: String) {
         val d = getDrawable(icon)?.mutate()
         d?.setTint(Color.WHITE)
-        val size = dp(20)
+        val size = dp(18)
         d?.setBounds(0, 0, size, size)
         v.setCompoundDrawables(null, d, null, null)
-        v.compoundDrawablePadding = dp(2)
+        v.compoundDrawablePadding = dp(1)
         v.text = label
         v.contentDescription = label
     }
@@ -927,8 +931,8 @@ class ClickService : AccessibilityService() {
 
     private fun buildPanel() {
         expandedView = LinearLayout(this).apply {
-            background = Ui.round(Ui.PANEL, dp(18).toFloat(), 0x26FFFFFF, dp(1))
-            setPadding(dp(4), dp(3), dp(4), dp(5))
+            background = Ui.round(Ui.PANEL, dp(13).toFloat(), 0x26FFFFFF, dp(1))
+            setPadding(dp(2), dp(1), dp(2), dp(2))
         }
         mainGroup = LinearLayout(this)
         moreGroup = LinearLayout(this).apply { visibility = View.GONE }
@@ -958,6 +962,7 @@ class ClickService : AccessibilityService() {
         infoText = TextView(this).apply {
             textSize = 9.5f
             gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(Ui.PANEL_SUB)
         }
         // 예약 세션 목록 표시 — 패널과 별개의 오버레이 창으로 띄워 패널 크기에 영향 주지 않는다.
@@ -1015,10 +1020,12 @@ class ClickService : AccessibilityService() {
         expandedView.addView(mainGroup)
         expandedView.addView(moreGroup)
 
-        panelParams = overlayParams(dp(4), resources.displayMetrics.heightPixels / 5)
+        panelParams = overlayParams(0, resources.displayMetrics.heightPixels / 5)
         // 패널을 끌면 예약 목록 오버레이도 같이 따라오게 한다
         lastOrientation = resources.configuration.orientation
-        makeDraggable(handle, expandedView, panelParams, onDragEnd = { refreshTouchCatchers() }, onMove = { positionScheduleView(); positionMemView() })
+        // 손잡이가 작으므로 맨 아래 상태 글자를 잡고 끌어도 옮겨진다
+        for (grip in listOf(handle, infoText))
+            makeDraggable(grip, expandedView, panelParams, onDragEnd = { refreshTouchCatchers() }, onMove = { positionScheduleView(); positionMemView() })
         applyPanelOrientation()
         wm.addView(expandedView, panelParams)
         panel = expandedView
@@ -1098,8 +1105,8 @@ class ClickService : AccessibilityService() {
     private fun applyPanelOrientation() {
         val horizontal = config.panelHorizontal
         // 안드로이드는 내용 크기 창을 먼저 폭 320dp로 재므로, 가로 배치는 그 안에 다 들어가야 글자가 안 깨진다
-        val btnW = dp(if (horizontal) 36 else 46)
-        val btnH = dp(42)
+        val btnW = dp(if (horizontal) 36 else 38)
+        val btnH = dp(35)
         val inner = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         expandedView.orientation = if (horizontal) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         for (group in listOf(mainGroup, moreGroup)) {
@@ -1108,15 +1115,15 @@ class ClickService : AccessibilityService() {
             for (i in 0 until group.childCount) {
                 val child = group.getChildAt(i)
                 child.layoutParams = when (child) {
-                    handleView -> if (horizontal) LinearLayout.LayoutParams(dp(16), btnH) else LinearLayout.LayoutParams(btnW, dp(18))
+                    handleView -> if (horizontal) LinearLayout.LayoutParams(dp(HANDLE_DP), btnH) else LinearLayout.LayoutParams(btnW, dp(HANDLE_DP))
                     infoText -> if (horizontal) LinearLayout.LayoutParams(dp(36), btnH)
-                    else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) }
-                    else -> LinearLayout.LayoutParams(btnW, btnH).apply { if (child !== playBtn) { if (horizontal) leftMargin = dp(1) else topMargin = dp(1) } }
+                    else LinearLayout.LayoutParams(btnW, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    else -> LinearLayout.LayoutParams(btnW, btnH)
                 }
             }
         }
         // 세로일 때 더보기 줄은 손잡이 높이만큼 내려 버튼끼리 줄을 맞춘다
-        moreGroup.setPadding(if (horizontal) dp(16) else dp(3), if (horizontal) dp(3) else dp(18), 0, 0)
+        moreGroup.setPadding(if (horizontal) dp(HANDLE_DP) else 0, if (horizontal) 0 else dp(HANDLE_DP), 0, 0)
         setBtn(orientBtn, R.drawable.ic_rotate, if (horizontal) "세로로" else "가로로")
     }
 
@@ -2186,6 +2193,7 @@ class ClickService : AccessibilityService() {
         val (leadRow2, readLead2) = hmsRow(c, b.leadSec)
         val hm2 = Ui.Chips(c, listOf("분:초", "시:분"), if (b.twoIsHourMinute) 1 else 0)
         val (twoRow, twoSw) = Ui.switchRow(c, "타이머 2도 함께 보기", "두 타이머 중 먼저 끝나는 쪽의 대기 장소로 가서 그쪽 매크로를 실행합니다", b.enabled)
+        val (cutRow, cutSw) = Ui.switchRow(c, "다른 타이머가 되면 끊고 넘어가기", "본 매크로가 도는 중에 다른 타이머가 0이 되면 바로 끊고 그쪽 매크로를 합니다. 끄면 끝까지 한 뒤 넘어갑니다", a.cutMain)
         fun readSecond(): String? {
             val r = mainRep2.text.toString().toIntOrNull()
             val o = offset2.text.toString().ifBlank { "0" }.toDoubleOrNull()
@@ -2226,6 +2234,7 @@ class ClickService : AccessibilityService() {
                     a.leadSec = l
                     a.twoIsHourMinute = hm.index == 1
                     a.loop = loopSw.isChecked
+                    a.cutMain = cutSw.isChecked
                     null
                 }
             }
@@ -2311,6 +2320,7 @@ class ClickService : AccessibilityService() {
                     pickerButton(c, none("타이머 2를 읽은 위치로"), b.waitMacro, "타이머 2 대기 장소로 가는 매크로") { b.waitMacro = it }))
                 addView(step(4, "타이머 2가 끝나면 실행할 매크로", pickerButton(c, none(if (saved) "이 매크로 ($current)" else "이 매크로"), b.mainMacro, "타이머 2 매크로") { b.mainMacro = it; syncIdle() },
                     Ui.stepRow(c, "반복 (회)", mainRep2, 1, 1), Ui.stepRow(c, "시작 보정 (초)\n-1 = 1초 먼저", offset2, 1, -3600, 3600)))
+                addView(cutRow, Ui.wide(dp(12)))
                 visibility = if (b.enabled) View.VISIBLE else View.GONE
                 twoSw.setOnCheckedChangeListener { _, on -> visibility = if (on) View.VISIBLE else View.GONE; b.enabled = on; a.second = b; syncIdle() }
             })
@@ -3464,6 +3474,20 @@ class ClickService : AccessibilityService() {
         idleTimers = null
         endCurrentRun()
         autoRunMacro(AutoPhase.MAIN, target.mainMacro, target.mainRepeats)
+        if (running && auto.cutMain) cutMainAtNext()
+    }
+
+    /** 본 매크로가 도는 중에 다른 타이머가 0이 되면 끊고 넘어간다. 거의 동시거나 이미 지나 있었다면 둘 다 하도록 끊지 않는다. */
+    private fun cutMainAtNext() {
+        val now = SystemClock.uptimeMillis()
+        val next = autoFires.indices.filter { autoFires[it] > now + AUTO_SAME_MS }.minByOrNull { autoFires[it] } ?: return
+        val gen = autoGen
+        handler.postDelayed({
+            if (!running || gen != autoGen) return@postDelayed
+            runLog("⏲ 타이머 ${next + 1} 시간이 되어 '${target.mainLabel}'을(를) 끊고 넘어감")
+            endCurrentRun()
+            autoPhaseDone()
+        }, autoFires[next] - now)
     }
 
     /** 타이머 자리를 한 번 캡처해 읽는다. 캡처하는 동안 우리 앱의 표시(원·패널 등)는 잠깐 숨긴다. */
