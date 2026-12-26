@@ -111,6 +111,7 @@ class ClickService : AccessibilityService() {
         private const val AUTO_READ_TIMEOUT_MS = 20_000L
         /** 안 떠 있던 타이머를 다시 보러 갔을 때, 이만큼 봐도 숫자가 없으면 아직 안 뜬 것으로 본다 */
         private const val AUTO_PEEK_MS = 5_000L
+        private const val AUTO_NO_CYCLE_MS = 60_000L
         /** 평소 매크로 한 바퀴가 이보다 짧으면, 이만큼은 돌고 나서 타이머를 다시 보러 간다 */
         private const val AUTO_PEEK_GAP_MS = 30_000L
     }
@@ -310,6 +311,8 @@ class ClickService : AccessibilityService() {
     /** 안 떠 있는 타이머가 있어, 지금 도는 대기 중 매크로가 끝나면 다시 읽으러 갈 것인가 / 지금 다시 읽으러 간 것인가 */
     private var autoPeek = false
     private var autoPeeking = false
+    /** 다시 읽으러 다녀오는 동안 이어 갈, 평소 매크로 안 예약 포인트들의 다음 시각과 끝 시각 (null = 처음부터) */
+    private var idleTimers: Pair<LongArray, LongArray>? = null
     /** 이번에 숫자가 없어서가 아니라 화면을 캡처하지 못해서 못 읽었는가 */
     private var autoReadBroken = false
     /** 본 매크로를 한 번이라도 마쳤는가 */
@@ -2993,6 +2996,7 @@ class ClickService : AccessibilityService() {
             autoPeek = false
             autoPeeking = false
             autoMained = false
+            idleTimers = null
             enterRunning(if (test) "타이머 읽기 시험" else "타이머 자동", waiting = true)
             planResumes = resumes
             baseConfig = config
@@ -3012,13 +3016,13 @@ class ClickService : AccessibilityService() {
 
     /**
      * 단계 매크로를 실행한다. 이동·복귀는 끝나야 다음으로 넘어가므로 무한 반복이면 1회로 본다.
-     * '시간 동안 반복' 매크로는 그 시간만큼 돌고 스스로 끝난다. 대기 중 매크로는 횟수처럼 그 시간도 무시하고 계속 돈다.
+     * '시간 동안 반복' 매크로는 그 시간만큼 돌고 스스로 끝난다. 대기 중 매크로는 횟수처럼 그 시간과 실행 시간 제한도 무시하고 계속 돈다.
      */
     private fun autoRunMacro(phase: AutoPhase, name: String, repeats: Int?) {
         val c = loadRunMacro(name)
         if (c == null) { autoStop("매크로 '$name'을(를) 불러오지 못해 정지했습니다"); return }
         enterPhase(phase)
-        if (phase == AutoPhase.IDLE) c.maxRunSeconds = 0
+        if (phase == AutoPhase.IDLE) { c.maxRunSeconds = 0; c.maxRunMinutes = 0 }
         config = c
         rebuildMarkers()
         activeRepeat = repeats ?: if (c.maxRunSeconds > 0) c.repeat else c.repeat.coerceAtLeast(1)
@@ -3092,6 +3096,7 @@ class ClickService : AccessibilityService() {
     private fun autoPeekAgain() {
         planResumes = 0
         persistPlan()
+        idleTimers = if (timerNext.any { it != Long.MAX_VALUE } || mainIdx.isNotEmpty()) timerNext.clone() to timerEnd.clone() else null
         endCurrentRun()
         if (autoFireAt > 0L && SystemClock.uptimeMillis() + rereadMs() >= leaveBy()) { autoIdle(); return }
         autoPeeking = true
@@ -3114,7 +3119,7 @@ class ClickService : AccessibilityService() {
         val settle = if (autoReadIdx > 0 && timer.goMacro.isEmpty()) 0L else auto.settleMs.toLong()
         val deadline = SystemClock.uptimeMillis() + settle + AUTO_READ_TIMEOUT_MS
         // 전에도 안 떠 있던 타이머는 숫자가 하나도 안 보이면 오래 기다리지 않는다
-        val glance = if (autoPeeking && autoFires[autoReadIdx] == 0L) SystemClock.uptimeMillis() + settle + AUTO_PEEK_MS else Long.MAX_VALUE
+        val glance = if (canPeek() && (autoPeeking || autoMained) && autoFires[autoReadIdx] == 0L) SystemClock.uptimeMillis() + settle + AUTO_PEEK_MS else Long.MAX_VALUE
         var tries = 0
         var seen = false
         fun again() {
@@ -3268,12 +3273,13 @@ class ClickService : AccessibilityService() {
     }
 
     /** 안 떠 있는 타이머를 바퀴 사이에 다시 보러 갈 수 있는가: 타이머 2개를 쓰고, 평소 돌릴 매크로가 있을 때 */
-    private fun canPeek() = auto.timers.size > 1 && (auto.loop || !autoMained) && idleCycleMs() != null
+    private fun canPeek() = auto.timers.size > 1 && (auto.loop || !autoMained) && idleName()?.let { loadRunMacro(it) } != null
 
     /** 안 떠 있는 타이머가 있으면 대기 중 매크로를 몇 바퀴 돌고 다시 읽으러 갈지. 0 = 다시 읽지 않는다 */
     private fun peekRepeats(now: Long): Int {
         if (auto.timers.indices.none { autoFires[it] == 0L } || !canPeek()) return 0
-        val one = (idleCycleMs() ?: return 0).coerceAtLeast(1)
+        // 예약 포인트만 있어 바퀴가 없는 매크로는 1분쯤 돌린 것을 한 바퀴로 본다
+        val one = (idleCycleMs() ?: AUTO_NO_CYCLE_MS).coerceAtLeast(1)
         val n = ((AUTO_PEEK_GAP_MS + one - 1) / one).coerceAtLeast(1)
         return if (autoFireAt == 0L || now + n * one + rereadMs() < leaveBy()) n.toInt() else 0
     }
@@ -3286,7 +3292,7 @@ class ClickService : AccessibilityService() {
         autoPeek = peek > 0
         if (autoFireAt == 0L) { // 둘 다 아직 안 떠 있음
             idleByCycle = false
-            if (autoPeek) autoRunMacro(AutoPhase.IDLE, idleName()!!, peek) else autoRestart()
+            if (autoPeek) { autoRunMacro(AutoPhase.IDLE, idleName()!!, peek); peekLater() } else autoRestart()
             return
         }
         // 이미 시간이 됐어도, 대기 장소에서 시작하는 매크로라면 거기까지는 가서 실행한다
@@ -3301,7 +3307,15 @@ class ClickService : AccessibilityService() {
         val idle = idleName()
         if (idle != null) autoRunMacro(AutoPhase.IDLE, idle, peek)
         else { enterPhase(AutoPhase.IDLE); waitUntil(autoFireAt) }
+        if (autoPeek) peekLater()
         if (running) autoTick(cutAt)
+    }
+
+    /** 바퀴를 셀 수 없는 평소 매크로는 스스로 끝나지 않으므로, 정한 시간이 지나면 끊고 타이머를 다시 읽으러 간다. */
+    private fun peekLater() {
+        if (!running || idleCycleMs() != null) return
+        val gen = autoGen
+        handler.postDelayed({ if (running && gen == autoGen) autoPeekAgain() }, AUTO_NO_CYCLE_MS)
     }
 
     private fun autoTick(cutAt: Long = Long.MAX_VALUE) {
@@ -3320,6 +3334,7 @@ class ClickService : AccessibilityService() {
     private fun autoMain() {
         autoFireAt = 0L
         autoFires[autoIdx] = 0L
+        idleTimers = null
         endCurrentRun()
         autoRunMacro(AutoPhase.MAIN, target.mainMacro, target.mainRepeats)
     }
@@ -3484,6 +3499,7 @@ class ClickService : AccessibilityService() {
         endingPass = false
         setCycle(mainIdx)
         initTimers(SystemClock.uptimeMillis())
+        if (autoPhase == AutoPhase.IDLE) resumeIdleTimers(SystemClock.uptimeMillis())
         // 실행 중에는 마커가 움직이지 않으므로 터치 좌표를 한 번만 계산한다 (상태바/노치 오프셋 보정)
         // 마커 뷰가 아직 배치되지 않았을 수 있으므로(종료 매크로처럼 방금 그린 경우) 저장된 좌표를 바로 쓴다.
         // 마커 중심 = 포인트 좌표(화면 좌표)이므로 그대로 터치 지점이 된다.
@@ -3835,6 +3851,20 @@ class ClickService : AccessibilityService() {
         }
         activeTimed = -1
         timedRepeat = 0
+    }
+
+    /** 타이머를 다시 읽고 온 평소 매크로의 예약 포인트를 이어 간다. 그사이 여러 번 밀렸으면 한 번만 누른다. */
+    private fun resumeIdleTimers(now: Long) {
+        val (next, end) = idleTimers ?: return
+        idleTimers = null
+        if (next.size != timerNext.size) return
+        timerNext = next
+        timerEnd = end
+        config.points.forEachIndexed { i, p ->
+            val gap = p.intervalSec * 1000L
+            if (gap > 0 && next[i] < now) next[i] += (now - next[i]) / gap * gap
+            if (next[i] != Long.MAX_VALUE && next[i] >= end[i]) next[i] = Long.MAX_VALUE
+        }
     }
 
     /** 시각 at까지 차례가 된 예약 포인트 중 번호가 가장 앞선 것, 없으면 -1 */
