@@ -131,6 +131,8 @@ data class Config(
     var autoResume: Boolean = true,
     /** 패널 옆에 타이머 자동 안내와 남은 시간을 보여줄지 (패널의 시간숨김 버튼) */
     var showTimers: Boolean = true,
+    /** 읽어 둔 타이머를 모든 매크로가 함께 써서, 매크로를 바꾸거나 멈춰도 시간이 되면 실행할지 */
+    var keepTimers: Boolean = true,
     /** 이 매크로의 타이머 자동 세팅 (매크로마다 따로 저장된다) */
     var auto: AutoTimer = AutoTimer(),
 ) {
@@ -627,6 +629,16 @@ object Store {
     /** 저장된 매크로의 포인트와 실행 설정을 cfg에 덮어쓴다. 없으면 false. */
     fun applyMacro(ctx: Context, name: String, cfg: Config): Boolean {
         val o = macros(ctx).optJSONObject(name) ?: return false
+        return applyJson(ctx, o, name, cfg)
+    }
+
+    /** 매크로 내용을 통째로 글자로 만든다. [applySnapshot] 으로 되살린다. */
+    fun snapshot(cfg: Config): String = toJson(cfg).toString()
+
+    fun applySnapshot(ctx: Context, raw: String, name: String, cfg: Config): Boolean =
+        try { applyJson(ctx, JSONObject(raw), name, cfg) } catch (_: Exception) { false }
+
+    private fun applyJson(ctx: Context, o: JSONObject, name: String, cfg: Config): Boolean {
         val m = try {
             fromJson(o)
         } catch (e: Exception) {
@@ -711,6 +723,35 @@ object Store {
 
     fun clearPlan(ctx: Context) {
         try { prefs(ctx).edit().remove(PLAN_KEY).apply() } catch (_: Exception) {}
+    }
+
+    private const val BOOK_KEY = "timer_booking"
+
+    /** 잡아 둔 타이머를 저장한다 (null = 지움). 앱이 꺼졌다 켜져도 이어지게 시각은 벽시계로 남긴다. */
+    fun saveBooking(ctx: Context, b: Booking?) {
+        try {
+            if (b == null) { prefs(ctx).edit().remove(BOOK_KEY).apply(); return }
+            val shift = System.currentTimeMillis() - android.os.SystemClock.uptimeMillis()
+            val o = JSONObject().put("auto", b.auto.toJson()).put("owner", b.owner).put("self", b.self)
+                .put("fires", JSONArray().apply { b.fires.forEach { put(if (it > 0L) it + shift else 0L) } })
+                .put("held", JSONArray().apply { b.held.forEach { put(it) } })
+            prefs(ctx).edit().putString(BOOK_KEY, o.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun loadBooking(ctx: Context): Booking? = try {
+        prefs(ctx).getString(BOOK_KEY, null)?.let { raw ->
+            val o = JSONObject(raw)
+            val shift = System.currentTimeMillis() - android.os.SystemClock.uptimeMillis()
+            val f = o.getJSONArray("fires")
+            val h = o.getJSONArray("held")
+            // 켠 지 얼마 안 돼 uptime 이 0 이하가 될 만큼 지난 것은 이미 놓친 타이머다
+            Booking(AutoTimer.fromJson(o.getJSONObject("auto")), o.optString("owner"), o.optString("self"),
+                LongArray(2) { i -> f.getLong(i).let { if (it > 0L) (it - shift).coerceAtLeast(0L) else 0L } }, BooleanArray(2) { h.optBoolean(it) })
+                .takeIf { b -> b.fires.any { it > 0L } }
+        }
+    } catch (_: Exception) {
+        null
     }
 
     // ------------------------------------------------------------- 타이머 자동 세팅
@@ -813,6 +854,7 @@ object Store {
             dimWhileWaiting = o.optBoolean("dimWhileWaiting", false),
             autoResume = o.optBoolean("autoResume", true),
             showTimers = o.optBoolean("showTimers", true),
+            keepTimers = o.optBoolean("keepTimers", true),
             auto = o.optJSONObject("auto")?.let { AutoTimer.fromJson(it) } ?: AutoTimer(),
         ).apply {
             // 예전 앱을 거치며 screenW/H 만 바뀐 기록이면 spec 은 낡은 값이라 쓰지 않는다
@@ -869,6 +911,7 @@ object Store {
             .put("dimWhileWaiting", cfg.dimWhileWaiting)
             .put("autoResume", cfg.autoResume)
             .put("showTimers", cfg.showTimers)
+            .put("keepTimers", cfg.keepTimers)
             .put("auto", cfg.auto.toJson())
     }
 }

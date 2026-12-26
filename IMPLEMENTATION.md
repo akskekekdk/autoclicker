@@ -132,6 +132,7 @@ data class RunSession(var startSec: Int, var repeats: Int, var macro: String)
   - `applySessionMacro()`: 세션의 매크로를 `config`에 올림(빈 이름이면 baseConfig=현재 매크로). 세션 안 매크로가 또 예약을 돌리지 않게 `sessions.clear()`.
 - `activeRepeat = session.repeats`(0=무한). 세션 반복은 **매크로 자체의 repeat를 덮어씀**.
 - 세션이 자기 반복을 다 마치면: 뒤에 세션이 더 있으면 다음 시각까지 유휴 대기, 마지막이면 종료/종료 매크로.
+- **잡아 둔 타이머(Booking)**: 타이머 자동이 읽은 시각은 모든 매크로가 함께 쓴다(`keepTimers`, 기본 켜짐). `bookTick`이 1초마다 살펴서, 멈춰 있거나 다른 매크로가 도는 중이어도 시간이 되면 `fireBooking()`으로 끊고 실행한 뒤 `finishDetached()`에서 하던 실행으로 돌아간다. 앱이 꺼졌다 켜져도 이어지게 벽시계로 저장한다.
 - **실행 중 예약 목록 표시**: 실행 중에는 `config.sessions`가 비므로(세션 매크로로 교체됨), 시작 때 고정한 `scheduleSessions`를 읽어 목록/카운트다운을 보여준다. 포맷: `N. [시간값] 매크로이름 횟수`, 시간값은 실행 중엔 `[M:SS 뒤]`/`[실행 중]`/`[완료]`, 정지 중엔 설정 시각.
 
 ---

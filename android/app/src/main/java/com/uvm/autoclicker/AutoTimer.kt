@@ -78,6 +78,9 @@ data class AutoTimer(
 
     val mainLabel get() = mainMacro.ifEmpty { "이 매크로" }
 
+    /** 화면의 같은 타이머를 가리키는가 (복사한 매크로 등) */
+    fun sameTimer(o: AutoTimer) = goMacro == o.goMacro && left == o.left && top == o.top && right == o.right && bottom == o.bottom
+
     val hasRegion get() = right - left >= 8 && bottom - top >= 8
 
     /** 지금 화면 크기에 맞춘 타이머 자리. 가로/세로 방향이 다르면 null. */
@@ -125,6 +128,27 @@ data class AutoTimer(
             o.optBoolean("waitAgain", false), o.optInt("waitGap", 60).coerceIn(1, 86_400), o.optInt("waitUntil", 300).coerceIn(0, 86_400),
         )
     }
+}
+
+/**
+ * 읽어서 잡아 둔 타이머. 모든 매크로가 함께 쓴다: 다른 매크로로 바꾸거나 멈춰도 남아 있다가 시간이 되면 실행된다.
+ * fires 는 타이머별 실행 시각(uptime, 0 = 없음). 저장할 때만 벽시계로 바꾼다.
+ */
+class Booking(
+    var auto: AutoTimer,
+    /** 타이머를 읽은 매크로 이름 (저장하지 않은 매크로면 빈 문자열) */
+    var owner: String,
+    /** 그때의 매크로 내용. 저장하지 않은 매크로를 '이 매크로'로 실행할 때 쓴다 */
+    val self: String,
+    val fires: LongArray,
+    /** 대기 장소에 가 있던 중에 정지함: 미리 가지 않고 시간에 맞춰서만 간다 */
+    val held: BooleanArray = BooleanArray(2),
+) {
+    /** 타이머마다 움직이기 시작할 시각 (uptime, 없으면 MAX) */
+    val departs = LongArray(2) { Long.MAX_VALUE }
+    var warned = 0L
+
+    fun label(i: Int) = auto.timers.getOrNull(i)?.mainMacro?.ifEmpty { null } ?: owner.ifEmpty { "이 매크로" }
 }
 
 /**
