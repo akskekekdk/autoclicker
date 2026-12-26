@@ -13,7 +13,7 @@ data class AutoTimer(
     var goMacro: String = "",
     /** 원래 화면으로 돌아오는 매크로 (빈 문자열 = 없음) */
     var backMacro: String = "",
-    /** 기다리는 동안 계속 돌릴 매크로 (빈 문자열 = 가만히 대기) */
+    /** 기다리는 동안 계속 돌릴 매크로. IDLE_SELF = 이 매크로, IDLE_NONE = 가만히 대기, 빈 문자열 = 고르지 않음 ([idleRun] 참고) */
     var idleMacro: String = "",
     /** 타이머가 0이 되면 실행할 매크로 (빈 문자열 = 이 설정을 가진 매크로 자신) */
     var mainMacro: String = "",
@@ -35,9 +35,40 @@ data class AutoTimer(
     var leadSec: Int = 0,
     /** 대기 장소로 가는 매크로 (빈 문자열 = 타이머를 읽은 위치, 곧 이동 매크로) */
     var waitMacro: String = "",
+    /**
+     * 타이머 2 (null = 없음, enabled = 쓰는 중). 두 타이머 중 먼저 끝나는 쪽의 대기 장소와 본 매크로를 쓴다.
+     * 이동(goMacro: 타이머 1 화면에서 가는 길, 빈 문자열 = 같은 화면)·위치·보정·두 칸 형식·미리 가 있기·본 매크로만 쓰고 나머지는 타이머 1 의 것을 따른다.
+     */
+    var second: AutoTimer? = null,
 ) {
-    /** 대기 장소로 갈 때 돌릴 매크로. 빈 문자열이면 움직일 필요가 없다 */
-    val waitRoute get() = waitMacro.ifEmpty { goMacro }
+    /** 타이머 2 까지 따로 복사한다 */
+    fun dup() = copy(second = second?.copy())
+
+    /**
+     * 기다리는 동안 실제로 돌릴 매크로 이름 (빈 문자열 = 이 매크로 자신), 가만히 기다리면 null.
+     * 고르지 않았으면, 타이머마다 실행할 매크로가 따로 있을 때 이 매크로를 평소처럼 돌린다.
+     */
+    val idleRun: String? get() = when (idleMacro) {
+        IDLE_NONE -> null
+        IDLE_SELF -> ""
+        "" -> if (timers.all { it.mainMacro.isNotEmpty() }) "" else null
+        else -> idleMacro
+    }
+
+    /** 실제로 읽을 타이머들 */
+    val timers: List<AutoTimer> get() = listOfNotNull(this, second?.takeIf { it.enabled })
+
+    /** 본 매크로로 자기 자신(name)을 골랐으면 '이 매크로'로 바꾼 사본 (복사하거나 이름을 바꿔도 자기를 가리키게) */
+    fun ownedBy(name: String): AutoTimer = dup().also { d ->
+        for (t in listOfNotNull(d, d.second)) if (t.mainMacro == name) t.mainMacro = ""
+        if (name.isNotEmpty() && d.idleMacro == name) d.idleMacro = IDLE_SELF
+    }
+
+    /** i번째 타이머의 대기 장소로 갈 때 차례로 돌릴 매크로들. 비어 있으면 움직일 필요가 없다 */
+    fun waitRoute(i: Int): List<String> {
+        val t = timers[i]
+        return if (t.waitMacro.isNotEmpty()) listOf(t.waitMacro) else timers.take(i + 1).map { it.goMacro }.filter { it.isNotEmpty() }
+    }
 
     val mainLabel get() = mainMacro.ifEmpty { "이 매크로" }
 
@@ -51,7 +82,8 @@ data class AutoTimer(
         return Rect(left * w / screenW, top * h / screenH, right * w / screenW, bottom * h / screenH)
     }
 
-    fun usesMacro(name: String) = name == goMacro || name == backMacro || name == idleMacro || name == mainMacro || name == waitMacro
+    fun usesMacro(name: String): Boolean = name == goMacro || name == backMacro || name == idleMacro || name == mainMacro || name == waitMacro ||
+        second?.usesMacro(name) == true
 
     fun renameMacro(old: String, new: String) {
         if (goMacro == old) goMacro = new
@@ -59,9 +91,10 @@ data class AutoTimer(
         if (idleMacro == old) idleMacro = new
         if (mainMacro == old) mainMacro = new
         if (waitMacro == old) waitMacro = new
+        second?.renameMacro(old, new)
     }
 
-    fun toJson(): JSONObject = JSONObject()
+    fun toJson(): JSONObject = JSONObject().put("second", second?.toJson())
         .put("enabled", enabled).put("go", goMacro).put("back", backMacro).put("idle", idleMacro)
         .put("main", mainMacro).put("mainRepeats", mainRepeats)
         .put("l", left).put("t", top).put("r", right).put("b", bottom).put("sw", screenW).put("sh", screenH)
@@ -69,7 +102,11 @@ data class AutoTimer(
         .put("retries", retries).put("loop", loop).put("lead", leadSec).put("wait", waitMacro)
 
     companion object {
-        fun fromJson(o: JSONObject) = AutoTimer(
+        // 매크로 이름과 겹치지 않는 값
+        const val IDLE_SELF = "\u0001self"
+        const val IDLE_NONE = "\u0001none"
+
+        fun fromJson(o: JSONObject): AutoTimer = AutoTimer(
             o.optBoolean("enabled", false), o.optString("go"), o.optString("back"), o.optString("idle"),
             o.optString("main"), o.optInt("mainRepeats", 1).coerceAtLeast(1),
             o.optInt("l"), o.optInt("t"), o.optInt("r"), o.optInt("b"), o.optInt("sw"), o.optInt("sh"),
@@ -77,6 +114,7 @@ data class AutoTimer(
             o.optInt("settleMs", 1500).coerceIn(0, 120_000),
             o.optInt("retries", 3).coerceIn(0, 1000), o.optBoolean("loop", true),
             o.optInt("lead", 0).coerceIn(0, 86_400), o.optString("wait"),
+            o.optJSONObject("second")?.let { fromJson(it) },
         )
     }
 }

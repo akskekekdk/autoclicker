@@ -644,7 +644,7 @@ object Store {
         cfg.startDelaySec = m.startDelaySec
         cfg.endMacro = "" // 종료 매크로 기능 제거: 매크로를 불러와도 되살리지 않는다
         cfg.sessions = m.sessions.map { it.copy() }.toMutableList()
-        cfg.auto = m.auto.copy()
+        cfg.auto = m.auto.dup()
         cfg.screenW = m.screenW
         cfg.screenH = m.screenH
         cfg.screenReal = m.screenReal
