@@ -48,7 +48,21 @@ object TimerText {
     fun parse(raw: String, twoIsHourMinute: Boolean = false): TimerReading? {
         val text = raw.replace('：', ':').replace('\n', ' ').trim()
         val fixed = fixDigits(text)
-        return find(text, twoIsHourMinute) ?: find(fixed, twoIsHourMinute) ?: bare(fixed, twoIsHourMinute)
+        return find(text, twoIsHourMinute) ?: find(fixed, twoIsHourMinute) ?: bare(fixed, twoIsHourMinute) ?: amongWords(fixed, twoIsHourMinute)
+    }
+
+    /**
+     * 콜론이 안 보이는 숫자 옆에 다른 글자가 같이 잡힌 경우: "남은시간 2 08". 숫자가 한군데에만 모여 있고 세 자리 이상일 때만 본다.
+     * 0 은 받지 않는다 (타이머가 아닌 '0'을 끝난 것으로 볼 수 있다). 줄어들지 않는 숫자는 TimerTracker 가 거른다.
+     */
+    private fun amongWords(t: String, twoIsHourMinute: Boolean): TimerReading? {
+        val words = t.split(' ').filter { it.isNotEmpty() }
+        fun num(w: String) = w.all { it in '0'..'9' }
+        val from = words.indexOfFirst(::num)
+        if (from < 0) return null
+        val run = words.drop(from).takeWhile(::num)
+        if (words.count(::num) != run.size || run.sumOf { it.length } < 3) return null
+        return bare(run.joinToString(" "), twoIsHourMinute)?.takeIf { it.seconds > 0 }
     }
 
     private fun bare(t: String, twoIsHourMinute: Boolean): TimerReading? {
